@@ -278,6 +278,12 @@ void handleLine() {
     }
     return;
   }
+  if (line.equalsIgnoreCase("FACTORY DATA CHECK")) {
+    const String json = runCellularDataCheckJson();
+    Serial.print("@@DATA_CHECK:");
+    Serial.println(json);
+    return;
+  }
   if (line.substring(0, 12).equalsIgnoreCase("FACTORY WIFI")) {
     handleFactoryWifi(line.substring(12));
     return;

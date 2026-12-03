@@ -903,6 +903,7 @@ void registerApiRoutes() {
   server.on("/api/operator/scan", HTTP_POST, handleApiOperatorScan);
   server.on("/api/operator/select", HTTP_POST, handleApiOperatorSelect);
   server.on("/api/operator/auto", HTTP_POST, handleApiOperatorAuto);
+  server.on("/api/data-check", HTTP_POST, handleApiDataCheck);
   server.on("/api/config", HTTP_GET, handleApiConfigGet);
   server.on("/api/config", HTTP_POST, handleApiConfigPost);
   server.on("/api/wifi", HTTP_POST, handleApiWifiPost);

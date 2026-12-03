@@ -116,6 +116,7 @@ def main():
     sub.add_parser("probe", help="检测模组与 eUICC 状态")
     sub.add_parser("profiles", help="读取 eUICC 中已安装的 Profile 列表")
     sub.add_parser("modem-reset", help="硬重启蜂窝模组")
+    sub.add_parser("data-check", help="执行安全模式蜂窝数据联网检测（不操作 CGACT）")
     dl = sub.add_parser("download", help="写入单个 eSIM 激活码或 Apple eSIM 链接")
     dl.add_argument("activation", help="LPA:1$... 或 https://esimsetup.apple.com/...")
     dl.add_argument("--confirm", default="", help="运营商确认码（可选）")
@@ -136,6 +137,19 @@ def main():
                 res = send_command(fd, "FACTORY MODEM RESET", "@@MODEM_RESET:", timeout=35, verbose=args.verbose)
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0 if res.get("ok") else 1
+            if args.action == "data-check":
+                res = None
+                for _ in range(15):
+                    res = send_command(fd, "FACTORY DATA CHECK", "@@DATA_CHECK:", timeout=35, verbose=args.verbose)
+                    if res.get("ok"):
+                        break
+                    msg = res.get("message", "")
+                    if "其他" in msg or "模组忙" in msg:
+                        time.sleep(1.0)
+                        continue
+                    break
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0 if res and res.get("ok") else 1
             if args.action == "download":
                 res = do_download(fd, args.activation, args.confirm, args.timeout, args.verbose)
                 print(json.dumps(res, ensure_ascii=False, indent=2))

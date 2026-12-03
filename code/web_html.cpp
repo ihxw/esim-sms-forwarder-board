@@ -236,6 +236,13 @@ const char* htmlPage = R"rawliteral(<!doctype html>
 <div class="card-title" style="margin-top:16px"><h3>模组操作</h3><span class="badge warn">CAUTION</span></div><div id="modemButtons" class="btn-row"><button class="btn small" data-modem="signal">信号</button><button class="btn small" data-modem="operator">运营商</button><button class="btn small" data-modem="imei">IMEI</button><button class="btn small danger" data-modem="restart">软重启</button><button class="btn small danger" data-modem="hardreset">硬重启</button><button id="wifiRestartBtn" class="btn small danger">重启 Wi‑Fi</button></div></article>
 <article class="card card-pad"><div class="card-title"><h3>工具 · 发短信 / Ping</h3><span class="badge">TOOLS</span></div><label class="field"><span>目标号码</span><input id="toolPhone" class="input" inputmode="tel" placeholder="+8613800138000"></label><label class="field"><span>短信内容</span><textarea id="toolContent" class="input" rows="3" placeholder="发送短信可消耗余额（保号）"></textarea></label><p id="smsCapabilityHint" class="home-sim-notice">正在检查当前模组与运营商的短信能力…</p><div class="btn-row"><button id="toolSendSms" class="btn small accent">发送短信</button><button id="toolPing" class="btn small">Ping 测试（消耗少量流量）</button></div></article>
 </div>
+<article class="card card-pad" style="margin-top:14px" id="dataCheckCard">
+<div class="card-title"><div><p class="card-kicker">CELLULAR DATA DIAGNOSTICS</p><h3>数据联网检测</h3></div><span id="dcStateBadge" class="badge">安全模式 · 不操作 CGACT</span></div>
+<div class="form-grid"><label class="field"><span>DNS 测试域名</span><input id="dcDnsHost" class="input mono" value="dns.google" maxlength="63" placeholder="dns.google"></label><label class="field"><span>Ping 测试目标</span><input id="dcPingTarget" class="input mono" value="8.8.8.8" maxlength="63" placeholder="8.8.8.8"></label></div>
+<div class="btn-row" style="margin-bottom:12px"><button id="toolDataCheck" class="btn small primary" type="button">一键数据联网检测</button></div>
+<div class="ota-grid"><div class="ota-fact"><span>蜂窝注册</span><strong id="dcReg">--</strong></div><div class="ota-fact"><span>CGATT 附着</span><strong id="dcCgatt">--</strong></div><div class="ota-fact"><span>蜂窝 IP</span><strong id="dcIp" class="mono">--</strong></div><div class="ota-fact"><span>APN / PDP</span><strong id="dcApn" class="mono">--</strong></div><div class="ota-fact"><span>DNS 解析</span><strong id="dcDns" class="mono">--</strong></div><div class="ota-fact"><span>Ping 连通性</span><strong id="dcPing" class="mono">--</strong></div></div>
+<p id="dcHint" class="hint" style="margin-top:10px">自动检测 CEREG、CGATT、CGDCONT、CGPADDR、DNS 与 Ping，全程不执行 CGACT 开关，ML307Y 可安全使用。</p>
+</article>
 <article class="card card-pad" style="margin-top:14px"><div class="card-title"><h3>操作结果</h3><button id="clearDiag" class="btn small">清空</button></div><pre id="diagResult" class="terminal">诊断终端就绪。</pre></article>
 <details id="atBlock" class="card block"><summary>高级 · AT 指令终端</summary><div class="block-body"><p class="hint">指令会直接发送到蜂窝模组，请确认含义后操作。</p><pre id="atLog" class="terminal">AT 终端就绪。</pre><form id="atForm" class="at-row"><input id="atCmd" class="input" placeholder="AT+CSQ" autocomplete="off" required><button id="atBtn" class="btn primary" type="submit">发送</button></form></div></details>
 <details id="logBlock" class="card block"><summary>实时系统日志</summary><div class="block-body"><pre id="systemLog" class="terminal">展开后自动刷新。</pre><div class="btn-row" style="margin-top:9px"><button id="refreshLogBtn" class="btn small">立即刷新</button><button id="clearLogBtn" class="btn small">清空显示</button></div></div></details>
@@ -553,6 +560,39 @@ function appendDiag(label,text){var e=$('#diagResult'),now=new Date().toLocaleTi
 async function waitOutboundSms(){var deadline=Date.now()+90000;while(Date.now()<deadline){await new Promise(function(resolve){setTimeout(resolve,700)});var d=await api('/api/sms/send/status');if(d.state==='success')return d;if(d.state==='failed')throw new Error(msg(d,'短信发送失败'));if(d.state!=='queued'&&d.state!=='sending')throw new Error('短信发送状态异常')}throw new Error('等待发送结果超时，请稍后查看诊断日志')}
 $('#toolSendSms').addEventListener('click',async function(){var b=this,p=$('#toolPhone').value.trim(),c=$('#toolContent').value.trim();if(!p||!c){toast('请填写号码和短信内容',true);return}setBusy(b,true,'发送中…');appendDiag('发送短信','正在提交…');try{var queued=await post('/api/sms/send',{phone:p,content:c});appendDiag('发送短信',msg(queued,'已提交，等待模组发送…'));var done=await waitOutboundSms();appendDiag('发送短信',msg(done,'运营商已接收发送请求；这不代表对方已经收到'));toast('运营商已接收发送请求')}catch(e){if(!e.auth)appendDiag('发送短信','请求失败：'+e.message)}finally{setBusy(b,false)}});
 $('#toolPing').addEventListener('click',async function(){var b=this;setBusy(b,true,'Ping 中…');appendDiag('Ping 测试','正在检查当前模组的数据测试能力…');try{var d=await post('/ping','');appendDiag('Ping 测试',good(d)?msg(d,'完成'):('失败：'+msg(d,'未知错误')))}catch(e){if(!e.auth)appendDiag('Ping 测试','请求失败：'+e.message)}finally{setBusy(b,false)}});
+function renderDataCheck(d){
+  setText('#dcReg',pick(d.registration,'未知'));
+  setText('#dcCgatt',pick(d.cgattText,d.cgatt?'已附着 (1)':'未附着 (0)'));
+  setText('#dcIp',d.ip||'未分配');
+  setText('#dcApn',(d.apn||'(自动)')+(d.pdpType?' · '+d.pdpType:''));
+  var dns=d.dns||{},ping=d.ping||{};
+  setText('#dcDns',dns.result||'--');
+  setText('#dcPing',ping.result||'--');
+  var badge=$('#dcStateBadge');
+  if(ping.ok||dns.ok){badge.textContent='数据已连通';badge.className='badge good'}
+  else if(d.cgatt&&d.ip){badge.textContent='已获 IP · 待通外网';badge.className='badge warn'}
+  else{badge.textContent='未附着数据网';badge.className='badge bad'}
+  setText('#dcHint','模组 '+(d.modemFamily||'未知')+' · 全程未操作 CGACT 开关');
+}
+$('#toolDataCheck').addEventListener('click',async function(){
+  var b=this,dnsHost=($('#dcDnsHost').value||'').trim()||'dns.google',pingTarget=($('#dcPingTarget').value||'').trim()||'8.8.8.8';
+  setBusy(b,true,'检测中…');
+  $('#dcStateBadge').textContent='检测中…';
+  $('#dcStateBadge').className='badge warn';
+  appendDiag('数据联网检测','正在检测 CGATT / APN / IP / DNS ('+dnsHost+') / Ping ('+pingTarget+')，不操作 CGACT…');
+  try{
+    var d=await post('/api/data-check',{dnsHost:dnsHost,pingTarget:pingTarget});
+    if(!good(d))throw new Error(msg(d,'检测失败'));
+    renderDataCheck(d);
+    appendDiag('数据联网检测',msg(d,'检测完成'));
+  }catch(e){
+    if(!e.auth){
+      $('#dcStateBadge').textContent='检测失败';
+      $('#dcStateBadge').className='badge bad';
+      appendDiag('数据联网检测','失败：'+e.message);
+    }
+  }finally{setBusy(b,false)}
+});
 $('#tbReboot').addEventListener('click',function(){ask('重启设备？','ESP32 与模组整体重启，约 40–60 秒恢复，期间无法收短信。','确认重启',true,async function(){try{var d=await post('/api/reboot',{});toast(msg(d,'正在重启'))}catch(e){if(!e.auth)toast(e.message||'请求失败',true)}})});
 $('#saveWifiBtn').addEventListener('click',function(){ask('保存 WiFi 并重启？','设备将重启并按主备顺序连接 WiFi（约 40–60 秒）。','保存并重启',true,async function(){var c=collectWifiBody($('#wifiNetList'));if(!c.any){toast('至少填写一个 WiFi 名称',true);return}try{var d=await post('/api/wifi',c.body);toast(msg(d,'已保存，正在重启'))}catch(e){if(!e.auth)toast(e.message||'保存失败',true)}})});
 $('#clearWifiBtn').addEventListener('click',function(){ask('清空全部 WiFi？','清空并重启后，设备将开启配置热点 sms-forwarder（192.168.4.1），需连接热点重新配置。','全部清空',true,async function(){try{var d=await post('/api/wifi',{clearAll:'1'});toast(msg(d,'已清空，正在重启'))}catch(e){if(!e.auth)toast(e.message||'操作失败',true)}})});

@@ -32,7 +32,7 @@
 - **冷启动自动上电拉起**：`modemInit()` 启动时先快速探测 `AT`，若模组未上电（例如带 `MODEM_EN` 下拉电阻的硬件冷启动），自动通过 GPIO5 执行上电复位并重试初始化。
 - **完整短信链路**：PDU 编解码、最多 10 段长短信自动拼合、LittleFS 固定 50 条循环收件箱、网页主动发短信、黑名单过滤、定时任务与管理员短信指令。
 - **多通道推送**：支持企业微信、飞书、钉钉、Bark、Telegram、Gotify、PushPlus、Server 酱、SMTP 邮件、通用 POST JSON / GET 及自定义模板（最多 5 个通道 + 邮件）。
-- **运营商选网**：支持异步扫描附近网络、严格手动选网（目标拒绝时自动恢复原网络）与恢复自动选网。
+- **运营商选网与安全数据联网检测**：支持异步扫描附近网络、严格手动选网与恢复自动选网；诊断中心内置**一键数据联网检测**（`POST /api/data-check`），自动检测 `CEREG` 注册、`CGATT` 附着、`CGDCONT` APN/PDP、`CGPADDR` 蜂窝 IP、`AT+MDNSGIP` DNS 解析与 `AT+MPING` 连通性，全程**不操作 `CGACT` 开关**，在 `ML307Y` 与 `ML307A/C/R` 上均可安全使用。
 
 ### 3. Wi-Fi 连接、运维与量产
 - **稳定配网与保活**：支持最多 5 组主备 Wi-Fi 自动切换、持续断线自动恢复 `sms-forwarder` 配网热点，并提供 USB 串口配网脚本 `tools/wifi_usb.py`。
@@ -112,7 +112,10 @@ python3 tools/esim_usb.py -v download "LPA:1$smdp.example.com$MATCHING-ID" --con
 # 4. 批量写入（支持传入多个链接或 @links.txt；--stop-on-success 表示成功写入一条后停止）
 python3 tools/esim_usb.py -v batch --stop-on-success @links.txt
 
-# 5. 如需手动硬重启蜂窝模组
+# 5. 执行安全模式蜂窝数据联网检测（CGATT / APN / 蜂窝 IP / DNS / Ping，不操作 CGACT）
+python3 tools/esim_usb.py data-check
+
+# 6. 如需手动硬重启蜂窝模组
 python3 tools/esim_usb.py modem-reset
 ```
 
@@ -130,6 +133,7 @@ python3 tools/esim_usb.py modem-reset
 | `FACTORY ESIM DOWNLOAD <lpa_or_url> [confirm]` | `@@ESIM_DL:` | 启动异步 eSIM 下载与写入任务 |
 | `FACTORY ESIM STATUS` | `@@ESIM_DL:` | 查询当前写入阶段、已下载字节数与结果 |
 | `FACTORY MODEM RESET` | `@@MODEM_RESET:` | 通过 `MODEM_EN_PIN` 硬重启蜂窝模组 |
+| `FACTORY DATA CHECK` | `@@DATA_CHECK:` | 安全模式蜂窝数据联网检测（不操作 CGACT，返回 CGATT/APN/IP/DNS/Ping JSON） |
 
 ---
 

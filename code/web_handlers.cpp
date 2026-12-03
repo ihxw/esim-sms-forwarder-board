@@ -5,6 +5,8 @@
 #include "push.h"
 #include "auth.h"
 #include "esim_manager.h"
+#include "operator_manager.h"
+#include "ota_manager.h"
 #include "sim_manager.h"
 #include "sms_process.h"
 #include <atomic>
@@ -1480,6 +1482,366 @@ void handlePing() {
   json += "}";
 
   server.send(200, "application/json", json);
+}
+
+namespace {
+
+bool isSafeDiagHost(const String &host) {
+  if (host.length() < 1 || host.length() > 63) return false;
+  for (size_t i = 0; i < host.length(); ++i) {
+    const char c = host[i];
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+bool looksLikeIpLiteral(const String &token) {
+  if (token.length() < 3) return false;
+  if (token == "0.0.0.0" || token == "::" || token == "0:0:0:0:0:0:0:0") return false;
+  int dots = 0;
+  int colons = 0;
+  for (size_t i = 0; i < token.length(); ++i) {
+    const char c = token[i];
+    if (c == '.') {
+      ++dots;
+    } else if (c == ':') {
+      ++colons;
+    } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+      return false;
+    }
+  }
+  if (dots == 3 && colons == 0) return true;
+  if (colons >= 2) return true;
+  return false;
+}
+
+String stripQuotesTrim(String value) {
+  value.trim();
+  if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+    value = value.substring(1, value.length() - 1);
+  }
+  value.trim();
+  return value;
+}
+
+// Wait for an async URC line matching `urcPrefix` after issuing `cmd`.
+// Does NOT touch CGACT; calls server.handleClient() and feeds URC dispatcher.
+bool runAsyncAtUrc(const String &cmd, const char *urcPrefix, unsigned long timeoutMs,
+                   String &urcLine, bool &immediateError) {
+  urcLine = "";
+  immediateError = false;
+  checkSerial1URC();
+  Serial1.println(cmd);
+
+  unsigned long start = millis();
+  String resp;
+  resp.reserve(256);
+  while (millis() - start < timeoutMs) {
+    bool received = false;
+    while (Serial1.available()) {
+      received = true;
+      const char c = static_cast<char>(Serial1.read());
+      resp += c;
+      dispatchSerial1Byte(c, false);
+
+      int idx = resp.indexOf(urcPrefix);
+      if (idx >= 0) {
+        int end = resp.indexOf('\n', idx);
+        if (end >= 0) {
+          urcLine = resp.substring(idx, end);
+          urcLine.trim();
+          return true;
+        }
+      }
+      if (resp.indexOf("\nERROR") >= 0 || resp.indexOf("\rERROR") >= 0 ||
+          resp.startsWith("ERROR") || resp.indexOf("+CME ERROR") >= 0) {
+        immediateError = true;
+        return false;
+      }
+    }
+    server.handleClient();
+    if (!received) delay(2);
+  }
+  int idx = resp.indexOf(urcPrefix);
+  if (idx >= 0) {
+    urcLine = resp.substring(idx);
+    urcLine.trim();
+    return true;
+  }
+  return false;
+}
+
+String parseFirstIpFromCsv(const String &text) {
+  int pos = 0;
+  String found;
+  while (pos <= static_cast<int>(text.length())) {
+    int comma = text.indexOf(',', pos);
+    if (comma < 0) comma = text.length();
+    String token = stripQuotesTrim(text.substring(pos, comma));
+    if (looksLikeIpLiteral(token)) {
+      if (found.length()) found += ", ";
+      found += token;
+    }
+    if (comma >= static_cast<int>(text.length())) break;
+    pos = comma + 1;
+  }
+  return found;
+}
+
+}  // namespace
+
+String runCellularDataCheckJson(String pingTarget, String dnsHost) {
+  pingTarget.trim();
+  dnsHost.trim();
+  if (!pingTarget.length()) pingTarget = "8.8.8.8";
+  if (!dnsHost.length()) dnsHost = "dns.google";
+  if (!isSafeDiagHost(pingTarget) || !isSafeDiagHost(dnsHost)) {
+    return "{\"ok\":false,\"message\":\"Ping 目标或 DNS 域名格式无效\"}";
+  }
+  if (esimIsBusy() || operatorManagerIsBusy() || simManagerIsBusy() ||
+      smsStoredMessageIsBusy() || otaManagerBusy()) {
+    return "{\"ok\":false,\"message\":\"设备正在处理其他蜂窝或维护任务，请稍后重试\"}";
+  }
+  if (!modemAcquireExclusive()) {
+    return "{\"ok\":false,\"message\":\"模组忙，请稍后重试\"}";
+  }
+
+  logCaptureLn(String("开始数据联网检测（安全模式，不操作 CGACT）: DNS=") + dnsHost + ", Ping=" + pingTarget);
+
+  // 1. Network registration (AT+CEREG?)
+  int regCode = -1;
+  String regText = "未知";
+  String resp = sendATCommand("AT+CEREG?", 2000);
+  int pos = resp.indexOf("+CEREG:");
+  if (pos >= 0) {
+    int lineEnd = resp.indexOf('\n', pos);
+    if (lineEnd < 0) lineEnd = resp.length();
+    String fields = resp.substring(pos + 7, lineEnd);
+    fields.trim();
+    int comma = fields.indexOf(',');
+    String statStr = comma >= 0 ? fields.substring(comma + 1) : fields;
+    int nextComma = statStr.indexOf(',');
+    if (nextComma >= 0) statStr = statStr.substring(0, nextComma);
+    statStr.trim();
+    if (statStr.length() && isDigit(statStr[0])) {
+      regCode = statStr.toInt();
+      switch (regCode) {
+        case 0: regText = "未注册"; break;
+        case 1: regText = "已注册，本地网络"; break;
+        case 2: regText = "正在搜索网络"; break;
+        case 3: regText = "注册被拒绝"; break;
+        case 4: regText = "未知状态"; break;
+        case 5: regText = "已注册，漫游"; break;
+        default: regText = "状态码 " + String(regCode); break;
+      }
+    }
+  }
+  const bool registered = (regCode == 1 || regCode == 5);
+
+  // 2. Packet domain attach state (AT+CGATT?)
+  int cgattVal = -1;
+  resp = sendATCommand("AT+CGATT?", 2000);
+  pos = resp.indexOf("+CGATT:");
+  if (pos >= 0) {
+    int lineEnd = resp.indexOf('\n', pos);
+    if (lineEnd < 0) lineEnd = resp.length();
+    String val = resp.substring(pos + 7, lineEnd);
+    val.trim();
+    if (val.length() && isDigit(val[0])) {
+      cgattVal = val.toInt();
+    }
+  }
+  const bool attached = (cgattVal == 1);
+  const String cgattText = cgattVal == 1 ? "已附着 (1)" : (cgattVal == 0 ? "未附着 (0)" : "未知");
+
+  // 3. PDP type & APN (AT+CGDCONT?)
+  String pdpType = "";
+  String apn = "";
+  resp = sendATCommand("AT+CGDCONT?", 2000);
+  int searchFrom = 0;
+  while (searchFrom < static_cast<int>(resp.length())) {
+    int marker = resp.indexOf("+CGDCONT:", searchFrom);
+    if (marker < 0) break;
+    int lineEnd = resp.indexOf('\n', marker);
+    if (lineEnd < 0) lineEnd = resp.length();
+    String line = resp.substring(marker + 9, lineEnd);
+    line.trim();
+    int c1 = line.indexOf(',');
+    int c2 = c1 >= 0 ? line.indexOf(',', c1 + 1) : -1;
+    int c3 = c2 >= 0 ? line.indexOf(',', c2 + 1) : -1;
+    if (c1 > 0 && c2 > c1) {
+      int cid = line.substring(0, c1).toInt();
+      String candType = stripQuotesTrim(line.substring(c1 + 1, c2));
+      String candApn = stripQuotesTrim(c3 >= 0 ? line.substring(c2 + 1, c3) : line.substring(c2 + 1));
+      if (!pdpType.length() || cid == 1) {
+        pdpType = candType;
+        apn = candApn;
+        if (cid == 1) break;
+      }
+    }
+    searchFrom = lineEnd + 1;
+  }
+  if (!apn.length()) apn = "(自动)";
+  if (!pdpType.length()) pdpType = "未知";
+
+  // 4. Assigned cellular IP (AT+CGPADDR / AT+CGPADDR=1)
+  String ip;
+  resp = sendATCommand("AT+CGPADDR", 2000);
+  if (resp.indexOf("+CGPADDR:") < 0) {
+    resp = sendATCommand("AT+CGPADDR=1", 2000);
+  }
+  searchFrom = 0;
+  while (searchFrom < static_cast<int>(resp.length())) {
+    int marker = resp.indexOf("+CGPADDR:", searchFrom);
+    if (marker < 0) break;
+    int lineEnd = resp.indexOf('\n', marker);
+    if (lineEnd < 0) lineEnd = resp.length();
+    String line = resp.substring(marker + 9, lineEnd);
+    line.trim();
+    int c1 = line.indexOf(',');
+    if (c1 >= 0) {
+      String parsed = parseFirstIpFromCsv(line.substring(c1 + 1));
+      if (parsed.length()) {
+        if (ip.length()) ip += "; ";
+        ip += parsed;
+      }
+    }
+    searchFrom = lineEnd + 1;
+  }
+
+  // 5. DNS lookup & Ping connectivity (ONLY when attached or IP present; never touches CGACT)
+  bool dnsTested = false;
+  bool dnsOk = false;
+  String dnsResult = "未附着数据网或未分配 IP，已跳过";
+
+  bool pingTested = false;
+  bool pingOk = false;
+  int pingLatencyMs = -1;
+  int pingTtl = -1;
+  String pingResult = "未附着数据网或未分配 IP，已跳过";
+
+  if (attached || ip.length() > 0) {
+    // 5a. DNS via AT+MDNSGIP
+    dnsTested = true;
+    String urcLine;
+    bool immErr = false;
+    bool gotUrc = runAsyncAtUrc("AT+MDNSGIP=\"" + dnsHost + "\"", "+MDNSGIP:", 10000, urcLine, immErr);
+    if (!gotUrc && immErr) {
+      gotUrc = runAsyncAtUrc("AT+MDNSGIP=1,\"" + dnsHost + "\"", "+MDNSGIP:", 10000, urcLine, immErr);
+    }
+    if (gotUrc) {
+      int colon = urcLine.indexOf(':');
+      String params = colon >= 0 ? urcLine.substring(colon + 1) : urcLine;
+      String resolvedIps = parseFirstIpFromCsv(params);
+      if (resolvedIps.length()) {
+        dnsOk = true;
+        dnsResult = resolvedIps;
+      } else {
+        dnsResult = "解析失败 (" + urcLine + ")";
+      }
+    } else if (immErr) {
+      dnsResult = "当前模组不支持 AT+MDNSGIP 或数据承载未就绪";
+    } else {
+      dnsResult = "DNS 查询超时";
+    }
+
+    // 5b. Ping via AT+MPING (no CGACT toggle!)
+    pingTested = true;
+    urcLine = "";
+    immErr = false;
+    gotUrc = runAsyncAtUrc("AT+MPING=\"" + pingTarget + "\",10,1", "+MPING:", 12000, urcLine, immErr);
+    if (!gotUrc && immErr) {
+      gotUrc = runAsyncAtUrc("AT+MPING=1,\"" + pingTarget + "\",10,1", "+MPING:", 12000, urcLine, immErr);
+    }
+    if (gotUrc) {
+      int colon = urcLine.indexOf(':');
+      String params = colon >= 0 ? urcLine.substring(colon + 1) : urcLine;
+      params.trim();
+      int c1 = params.indexOf(',');
+      if (c1 > 0) {
+        int code = params.substring(0, c1).toInt();
+        String rest = params.substring(c1 + 1);
+        int c2 = rest.indexOf(',');
+        int c3 = c2 >= 0 ? rest.indexOf(',', c2 + 1) : -1;
+        int c4 = c3 >= 0 ? rest.indexOf(',', c3 + 1) : -1;
+        String replyIp = c2 >= 0 ? stripQuotesTrim(rest.substring(0, c2)) : stripQuotesTrim(rest);
+        if ((code == 0 || code == 1) && looksLikeIpLiteral(replyIp)) {
+          pingOk = true;
+          if (c3 >= 0) {
+            String latStr = c4 >= 0 ? rest.substring(c3 + 1, c4) : rest.substring(c3 + 1);
+            latStr.trim();
+            if (latStr.length() && isDigit(latStr[0])) pingLatencyMs = latStr.toInt();
+          }
+          if (c4 >= 0) {
+            String ttlStr = rest.substring(c4 + 1);
+            ttlStr.trim();
+            if (ttlStr.length() && isDigit(ttlStr[0])) pingTtl = ttlStr.toInt();
+          }
+          pingResult = "目标 " + replyIp;
+          if (pingLatencyMs >= 0) pingResult += " · 延迟 " + String(pingLatencyMs) + " ms";
+          if (pingTtl >= 0) pingResult += " · TTL " + String(pingTtl);
+        } else {
+          pingResult = "Ping 失败 (" + urcLine + ")";
+        }
+      } else {
+        pingResult = "Ping 超时或不可达 (" + urcLine + ")";
+      }
+    } else if (immErr) {
+      pingResult = "模组拒绝 AT+MPING 或数据承载未就绪";
+    } else {
+      pingResult = "Ping 超时，未收到回包";
+    }
+  }
+
+  modemReleaseExclusive();
+
+  String summary = "蜂窝注册: " + regText +
+                   "\nCGATT 附着: " + cgattText +
+                   "\nAPN / PDP: " + apn + " (" + pdpType + ")" +
+                   "\n蜂窝 IP: " + (ip.length() ? ip : String("未分配")) +
+                   "\nDNS (" + dnsHost + "): " + dnsResult +
+                   "\nPing (" + pingTarget + "): " + pingResult +
+                   "\n安全提示: 全程未操作 CGACT 开关";
+
+  logCaptureLn(String("数据联网检测完成: CGATT=") + cgattText + ", IP=" +
+               (ip.length() ? ip : String("无")) + ", DNS=" + (dnsOk ? "OK" : "FAIL") +
+               ", Ping=" + (pingOk ? "OK" : "FAIL"));
+
+  String json;
+  json.reserve(900);
+  json = "{\"ok\":true,\"modemFamily\":\"" + jsonEscape(detectedModemFamily) +
+         "\",\"cgactTouched\":false,\"registered\":" + String(registered ? "true" : "false") +
+         ",\"registrationCode\":" + String(regCode) +
+         ",\"registration\":\"" + jsonEscape(regText) +
+         "\",\"cgatt\":" + String(attached ? "true" : "false") +
+         ",\"cgattCode\":" + String(cgattVal) +
+         ",\"cgattText\":\"" + jsonEscape(cgattText) +
+         "\",\"pdpType\":\"" + jsonEscape(pdpType) +
+         "\",\"apn\":\"" + jsonEscape(apn) +
+         "\",\"ip\":\"" + jsonEscape(ip) +
+         "\",\"dns\":{\"tested\":" + String(dnsTested ? "true" : "false") +
+         ",\"ok\":" + String(dnsOk ? "true" : "false") +
+         ",\"host\":\"" + jsonEscape(dnsHost) +
+         "\",\"result\":\"" + jsonEscape(dnsResult) +
+         "\"},\"ping\":{\"tested\":" + String(pingTested ? "true" : "false") +
+         ",\"ok\":" + String(pingOk ? "true" : "false") +
+         ",\"target\":\"" + jsonEscape(pingTarget) +
+         "\",\"latencyMs\":" + String(pingLatencyMs) +
+         ",\"ttl\":" + String(pingTtl) +
+         ",\"result\":\"" + jsonEscape(pingResult) +
+         "\"},\"message\":\"" + jsonEscape(summary) + "\"}";
+  return json;
+}
+
+void handleApiDataCheck() {
+  if (!authRequireCsrf()) return;
+  String pingTarget = server.arg("pingTarget");
+  String dnsHost = server.arg("dnsHost");
+  String json = runCellularDataCheckJson(pingTarget, dnsHost);
+  const bool ok = json.startsWith("{\"ok\":true");
+  sendJsonResponse(ok ? 200 : 409, json);
 }
 
 

@@ -34,6 +34,8 @@ bool wifiRetrySavedNetwork(const String &ssid, String &message);
 String wifiConnectionTestJson();
 void handleATCommand();
 void handlePing();
+String runCellularDataCheckJson(String pingTarget = "", String dnsHost = "");
+void handleApiDataCheck();
 void handleLog();
 void handleModem();
 void handleWifi();

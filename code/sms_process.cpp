@@ -918,11 +918,7 @@ void processSerial1Line(String line, bool debugLog) {
   if (!line.length()) return;
   observeRegistrationLine(line);
   if (debugLog && !line.startsWith("+CMT:")) {
-    if (line.startsWith("+ICCID:")) {
-      logCaptureLn(String("Modem> +ICCID: [已脱敏]"));
-    } else {
-      logCaptureLn(String("Modem> " + line));
-    }
+    logCaptureF("Modem> [已脱敏，%u 字节]\n", static_cast<unsigned>(line.length()));
   }
 
   if (line.startsWith("+CMTI:")) {
@@ -993,9 +989,13 @@ void dispatchSerial1Byte(char value, bool debugLog) {
   if (serial1LineBuffer.length() < SERIAL_BUFFER_SIZE - 1) {
     serial1LineBuffer += value;
   } else {
+    const bool apduLine = serial1LineBuffer.startsWith("+CGLA:") ||
+                          serial1LineBuffer.startsWith("+CSIM:");
     serial1LineBuffer = "";
     smsRxState = SMS_RX_IDLE;
-    logCaptureLn(String("⚠️ 模组串口行过长，已丢弃"));
+    if (!apduLine) {
+      logCaptureLn(String("⚠️ 模组串口行过长，已丢弃"));
+    }
   }
 }
 

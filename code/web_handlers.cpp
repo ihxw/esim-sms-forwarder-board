@@ -7,6 +7,8 @@
 #include "esim_manager.h"
 #include "sim_manager.h"
 #include "sms_process.h"
+#include <atomic>
+#include <esp_wifi.h>
 
 // ---- 日志环形缓冲区 ----
 String logBuffer[LOG_BUF_SIZE];
@@ -122,6 +124,7 @@ constexpr unsigned long WIFI_RECOVERY_ATTEMPT_MS = 12000;
 enum WifiTestStage {
   WIFI_TEST_IDLE,
   WIFI_TEST_QUEUED,
+  WIFI_TEST_SCANNING,
   WIFI_TEST_CONNECTING,
   WIFI_TEST_RESTORING
 };
@@ -133,6 +136,16 @@ struct WifiTestJob {
   bool restoreOk = true;
   bool previousConnected = false;
   bool previousHadAp = false;
+  bool previousAutoReconnect = true;
+  bool saveOnSuccess = false;
+  bool saved = false;
+  bool traceRequested = false;
+  bool legacyRequested = false;
+  bool legacyApplied = false;
+  uint8_t originalProtocol = 0;
+  bool associationReached = false;
+  unsigned failureReason = 0;
+  int targetChannel = 0;
   WifiTestStage stage = WIFI_TEST_IDLE;
   unsigned long stageAt = 0;
   unsigned long updatedAt = 0;
@@ -146,6 +159,23 @@ struct WifiTestJob {
 };
 
 WifiTestJob wifiTestJob;
+std::atomic<unsigned> stationFailureReason{0};
+std::atomic<bool> stationAssociated{false};
+struct WifiTrace {
+  uint8_t station[6]{};
+  uint8_t accessPoint[6]{};
+  bool enabled = false;
+  std::atomic<bool> active{false};
+  std::atomic<unsigned> beacons{0};
+  std::atomic<unsigned> probes{0};
+  std::atomic<unsigned> auth{0};
+  std::atomic<unsigned> assoc{0};
+  std::atomic<unsigned> disconnects{0};
+  std::atomic<int> authStatus{-1};
+  std::atomic<int> assocStatus{-1};
+  std::atomic<int> disconnectReason{-1};
+};
+WifiTrace wifiTrace;
 unsigned long wifiDownSince = 0;
 bool wifiRecoveryActive = false;
 int wifiRecoveryNextIndex = 0;
@@ -164,26 +194,163 @@ int configuredWifiIndex(const String &ssid) {
   return -1;
 }
 
+uint16_t frameField(const uint8_t *bytes) {
+  return bytes[0] | (uint16_t(bytes[1]) << 8);
+}
+
+void countWifiManagementFrame(void *data, wifi_promiscuous_pkt_type_t type) {
+  if (!wifiTrace.active.load(std::memory_order_acquire) || type != WIFI_PKT_MGMT) return;
+  const auto *packet = static_cast<const wifi_promiscuous_pkt_t *>(data);
+  const auto *frame = packet->payload;
+  const unsigned size = packet->rx_ctrl.sig_len;
+  if (packet->rx_ctrl.rx_state || size < 28 || memcmp(frame + 10, wifiTrace.accessPoint, 6)) return;
+  const uint8_t subtype = frame[0] & 0xf0;
+  if (subtype == 0x80) {
+    wifiTrace.beacons.store(wifiTrace.beacons.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    return;
+  }
+  if (memcmp(frame + 4, wifiTrace.station, 6) || (frame[1] & 0x40)) return;
+  switch (subtype) {
+    case 0x50:
+      wifiTrace.probes.store(wifiTrace.probes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      break;
+    case 0xb0:
+      if (size < 34) break;
+      wifiTrace.auth.store(wifiTrace.auth.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      wifiTrace.authStatus.store(frameField(frame + 28), std::memory_order_relaxed);
+      break;
+    case 0x10:
+    case 0x30:
+      if (size < 34) break;
+      wifiTrace.assoc.store(wifiTrace.assoc.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      wifiTrace.assocStatus.store(frameField(frame + 26), std::memory_order_relaxed);
+      break;
+    case 0xa0:
+    case 0xc0:
+      if (size < 30) break;
+      wifiTrace.disconnects.store(wifiTrace.disconnects.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      wifiTrace.disconnectReason.store(frameField(frame + 24), std::memory_order_relaxed);
+      break;
+  }
+}
+
+void beginWifiTrace(const uint8_t *bssid) {
+  wifiTrace.enabled = false;
+  wifiTrace.beacons.store(0);
+  wifiTrace.probes.store(0);
+  wifiTrace.auth.store(0);
+  wifiTrace.assoc.store(0);
+  wifiTrace.disconnects.store(0);
+  wifiTrace.authStatus.store(-1);
+  wifiTrace.assocStatus.store(-1);
+  wifiTrace.disconnectReason.store(-1);
+  if (!bssid || esp_wifi_get_mac(WIFI_IF_STA, wifiTrace.station) != ESP_OK) return;
+  memcpy(wifiTrace.accessPoint, bssid, sizeof(wifiTrace.accessPoint));
+  wifi_promiscuous_filter_t filter{WIFI_PROMIS_FILTER_MASK_MGMT};
+  if (esp_wifi_set_promiscuous_filter(&filter) != ESP_OK ||
+      esp_wifi_set_promiscuous_rx_cb(countWifiManagementFrame) != ESP_OK) return;
+  wifiTrace.enabled = esp_wifi_set_promiscuous(true) == ESP_OK;
+  wifiTrace.active.store(wifiTrace.enabled, std::memory_order_release);
+}
+
+void stopWifiTrace() {
+  if (wifiTrace.active.load(std::memory_order_acquire)) {
+    wifiTrace.active.store(false, std::memory_order_release);
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_promiscuous_rx_cb(nullptr);
+  }
+}
+
+String explainConnectionFailure() {
+  switch (wifiTestJob.failureReason) {
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+      return "WiFi 认证或加密握手失败，请核对密码与路由器的加密方式";
+    case WIFI_REASON_AUTH_EXPIRE:
+      return "WiFi 认证超时或已失效";
+    case WIFI_REASON_STA_LEAVING:
+      return "WiFi 在取得 IP 前退出连接";
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+      return "找到了目标 WiFi，但加密方式不兼容";
+    case WIFI_REASON_NO_AP_FOUND:
+      return "连接时未找到目标 WiFi";
+    case WIFI_REASON_ASSOC_FAIL:
+    case WIFI_REASON_ASSOC_TOOMANY:
+      return "路由器拒绝关联，请检查接入限制";
+    default:
+      return wifiTestJob.associationReached ? "已关联路由器，但未取得 DHCP 地址" : "WiFi 连接测试失败";
+  }
+}
+
 void finishWifiTest(bool restoreOk) {
+  stopWifiTrace();
+  if (wifiTestJob.saveOnSuccess) WiFi.setAutoReconnect(wifiTestJob.previousAutoReconnect);
   wifiTestJob.active = false;
   wifiTestJob.done = true;
   wifiTestJob.restoreOk = restoreOk;
   wifiTestJob.stage = WIFI_TEST_IDLE;
   wifiTestJob.updatedAt = millis();
-  if (wifiTestJob.ok) {
+  wifiTestJob.targetPass = "";
+  wifiTestJob.previousPass = "";
+  if (wifiTestJob.saved) {
+    wifiTestJob.message = "WiFi 已连接并保存为主用网络";
+  } else if (wifiTestJob.saveOnSuccess && wifiTestJob.targetIp.length()) {
+    wifiTestJob.message = "WiFi 连接成功，但保存配置失败，已尝试恢复原网络";
+  } else if (wifiTestJob.ok) {
     wifiTestJob.message = restoreOk
                               ? "WiFi 连接测试成功，已恢复测试前的网络"
                               : "WiFi 连接测试成功，但原网络未恢复，已开启配置热点";
   } else {
-    wifiTestJob.message = restoreOk
-                              ? "WiFi 连接测试失败，已恢复测试前的网络"
-                              : "WiFi 连接测试失败且原网络未恢复，已开启配置热点";
+    wifiTestJob.message = explainConnectionFailure();
+    if (wifiTestJob.failureReason) wifiTestJob.message += "（原因码 " + String(wifiTestJob.failureReason) + "）";
+    wifiTestJob.message += restoreOk ? "，已恢复测试前的网络" : "，已开启配置热点";
   }
   logCaptureLn(wifiTestJob.message);
 }
 
+bool saveConnectedWifiAsPrimary() {
+  WifiNet previous[WIFI_NETS_MAX];
+  for (int i = 0; i < WIFI_NETS_MAX; ++i) previous[i] = config.wifiNets[i];
+  int backups = 0;
+  for (const WifiNet &net : previous) {
+    backups += net.ssid.length() && net.ssid != wifiTestJob.targetSsid;
+  }
+  if (backups >= WIFI_NETS_MAX) return false;
+  WifiNet &primary = config.wifiNets[0];
+  primary.ssid = wifiTestJob.targetSsid;
+  primary.pass = wifiTestJob.targetPass;
+  primary.ip = wifiTestJob.targetIp;
+  primary.gw = WiFi.gatewayIP().toString();
+  primary.mask = WiFi.subnetMask().toString();
+  primary.dns = WiFi.dnsIP().toString();
+  int next = 1;
+  for (int i = 0; i < WIFI_NETS_MAX; ++i) {
+    if (previous[i].ssid.length() && previous[i].ssid != primary.ssid) {
+      config.wifiNets[next++] = previous[i];
+    }
+  }
+  while (next < WIFI_NETS_MAX) config.wifiNets[next++] = WifiNet();
+  saveConfig();
+  bool saved = false;
+  if (preferences.begin("sms_config", true)) {
+    saved = preferences.getString("wifi0ssid", "") == primary.ssid &&
+            preferences.getString("wifi0pass", "") == primary.pass;
+    preferences.end();
+  }
+  if (!saved) {
+    for (int i = 0; i < WIFI_NETS_MAX; ++i) config.wifiNets[i] = previous[i];
+    saveConfig();
+  }
+  return saved;
+}
+
 void startWifiTestRestore() {
+  stopWifiTrace();
   WiFi.disconnect(false, false);
+  if (wifiTestJob.legacyApplied) esp_wifi_set_protocol(WIFI_IF_STA, wifiTestJob.originalProtocol);
+  if (wifiTestJob.saveOnSuccess) WiFi.setAutoReconnect(wifiTestJob.previousAutoReconnect);
   if (wifiTestJob.previousConnected && wifiTestJob.previousSsid.length()) {
     WiFi.mode(wifiTestJob.previousHadAp ? WIFI_AP_STA : WIFI_STA);
     WiFi.begin(wifiTestJob.previousSsid.c_str(), wifiTestJob.previousPass.c_str());
@@ -192,12 +359,45 @@ void startWifiTestRestore() {
     return;
   }
   if (wifiTestJob.previousHadAp) {
-    WiFi.mode(WIFI_AP);
+    if (wifiTestJob.saveOnSuccess) wifiStartAp();
+    else WiFi.mode(WIFI_AP);
     finishWifiTest(true);
     return;
   }
   wifiStartAp();
   finishWifiTest(false);
+}
+
+void beginWifiTestConnection(int candidates) {
+  int target = -1;
+  if (wifiTestJob.saveOnSuccess) {
+    for (int i = 0; i < candidates; ++i) {
+      if (WiFi.SSID(i) != wifiTestJob.targetSsid) continue;
+      if (wifiTestJob.targetPass.length() && WiFi.encryptionType(i) == WIFI_AUTH_OPEN) continue;
+      if (target < 0 || WiFi.RSSI(i) > WiFi.RSSI(target)) target = i;
+    }
+  }
+  uint8_t bssid[6];
+  const bool directed = target >= 0 && WiFi.BSSID(target);
+  if (directed) {
+    wifiTestJob.targetChannel = WiFi.channel(target);
+    memcpy(bssid, WiFi.BSSID(target), sizeof(bssid));
+  }
+  WiFi.scanDelete();
+  stationFailureReason.store(0, std::memory_order_relaxed);
+  stationAssociated.store(false, std::memory_order_relaxed);
+  if (wifiTestJob.legacyRequested &&
+      esp_wifi_get_protocol(WIFI_IF_STA, &wifiTestJob.originalProtocol) == ESP_OK) {
+    wifiTestJob.legacyApplied = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G) == ESP_OK;
+  }
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  if (wifiTestJob.traceRequested) beginWifiTrace(directed ? bssid : nullptr);
+  WiFi.begin(wifiTestJob.targetSsid.c_str(), wifiTestJob.targetPass.c_str(), wifiTestJob.targetChannel,
+             directed ? bssid : nullptr);
+  wifiTestJob.stage = WIFI_TEST_CONNECTING;
+  wifiTestJob.stageAt = millis();
+  wifiTestJob.message = "正在验证 WiFi 名称和密码";
+  logCaptureLn(String("开始测试WiFi: ") + wifiTestJob.targetSsid);
 }
 
 void serviceWifiTest() {
@@ -206,24 +406,52 @@ void serviceWifiTest() {
   if (wifiTestJob.stage == WIFI_TEST_QUEUED) {
     if (elapsed < WIFI_TEST_QUEUE_MS) return;
     WiFi.scanDelete();
-    WiFi.mode(wifiTestJob.previousHadAp ? WIFI_AP_STA : WIFI_STA);
+    WiFi.mode(wifiTestJob.previousHadAp && !wifiTestJob.saveOnSuccess ? WIFI_AP_STA : WIFI_STA);
     WiFi.disconnect(false, false);
-    WiFi.begin(wifiTestJob.targetSsid.c_str(), wifiTestJob.targetPass.c_str());
-    wifiTestJob.stage = WIFI_TEST_CONNECTING;
-    wifiTestJob.stageAt = millis();
-    wifiTestJob.message = "正在验证 WiFi 名称和密码";
-    logCaptureLn(String("开始测试WiFi: ") + wifiTestJob.targetSsid);
+    if (wifiTestJob.saveOnSuccess) {
+      WiFi.setAutoReconnect(false);
+      WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+      WiFi.scanNetworks(true, true, false, 150);
+      wifiTestJob.stage = WIFI_TEST_SCANNING;
+      wifiTestJob.stageAt = millis();
+      wifiTestJob.message = "正在寻找目标 WiFi 的接入点";
+    } else {
+      beginWifiTestConnection(0);
+    }
+    return;
+  }
+  if (wifiTestJob.stage == WIFI_TEST_SCANNING) {
+    int candidates = WiFi.scanComplete();
+    if (candidates != WIFI_SCAN_RUNNING) {
+      beginWifiTestConnection(candidates);
+    } else if (elapsed >= 10000) {
+      WiFi.scanDelete();
+      wifiTestJob.failureReason = WIFI_REASON_NO_AP_FOUND;
+      startWifiTestRestore();
+    }
     return;
   }
   if (wifiTestJob.stage == WIFI_TEST_CONNECTING) {
-    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == wifiTestJob.targetSsid) {
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == wifiTestJob.targetSsid &&
+        WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
       wifiTestJob.ok = true;
       wifiTestJob.targetIp = WiFi.localIP().toString();
       wifiTestJob.targetRssi = WiFi.RSSI();
+      if (wifiTestJob.saveOnSuccess) {
+        wifiTestJob.saved = saveConnectedWifiAsPrimary();
+        if (wifiTestJob.saved) {
+          if (wifiTestJob.previousHadAp) WiFi.mode(WIFI_STA);
+          finishWifiTest(true);
+          return;
+        }
+        wifiTestJob.ok = false;
+      }
       wifiTestJob.message = "目标 WiFi 已连接，正在恢复测试前的网络";
       startWifiTestRestore();
     } else if (elapsed >= WIFI_TEST_CONNECT_MS) {
       wifiTestJob.ok = false;
+      wifiTestJob.associationReached = stationAssociated.load(std::memory_order_relaxed);
+      wifiTestJob.failureReason = stationFailureReason.load(std::memory_order_relaxed);
       wifiTestJob.message = "目标 WiFi 连接超时，正在恢复测试前的网络";
       startWifiTestRestore();
     }
@@ -260,6 +488,21 @@ void startNextWifiRecoveryAttempt() {
   logCaptureLn(String("WiFi保活尝试: ") + net.ssid);
 }
 }  // namespace
+
+void wifiBeginDiagnostics() {
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_CONNECTED) {
+      stationAssociated.store(true, std::memory_order_relaxed);
+      stationFailureReason.store(0, std::memory_order_relaxed);
+    } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      unsigned reason = info.wifi_sta_disconnected.reason;
+      if (reason != WIFI_REASON_ASSOC_LEAVE && reason != WIFI_REASON_AUTH_LEAVE) {
+        stationAssociated.store(false, std::memory_order_relaxed);
+        stationFailureReason.store(reason, std::memory_order_relaxed);
+      }
+    }
+  });
+}
 
 bool wifiProvisioningMode() {
   return wifiModeHasAp();
@@ -313,7 +556,8 @@ String wifiScanStatusJson() {
     if (!first) json += ',';
     first = false;
     json += "{\"ssid\":\"" + jsonEscape(ssid) + "\",\"rssi\":" + String(WiFi.RSSI(i)) +
-            ",\"channel\":" + String(WiFi.channel(i)) + ",\"secure\":" +
+            ",\"channel\":" + String(WiFi.channel(i)) + ",\"authMode\":" +
+            String(static_cast<int>(WiFi.encryptionType(i))) + ",\"secure\":" +
             String(WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "false" : "true") +
             ",\"saved\":" + String(savedIndex >= 0 ? "true" : "false") +
             ",\"connected\":" + String(WiFi.isConnected() && WiFi.SSID() == ssid ? "true" : "false") + "}";
@@ -322,10 +566,11 @@ String wifiScanStatusJson() {
   return json;
 }
 
-bool wifiStartConnectionTest(const String &ssidValue, const String &passValue, String &message) {
+bool wifiStartConnectionTest(const String &ssidValue, const String &passValue, String &message,
+                             bool saveOnSuccess) {
   String ssid = ssidValue;
   String pass = passValue;
-  ssid.trim();
+  if (!saveOnSuccess) ssid.trim();
   if (!ssid.length() || ssid.length() > 32 || pass.length() > 64) {
     message = "WiFi 名称或密码长度无效";
     return false;
@@ -333,6 +578,14 @@ bool wifiStartConnectionTest(const String &ssidValue, const String &passValue, S
   if (wifiTestJob.active || wifiRecoveryActive || WiFi.scanComplete() == WIFI_SCAN_RUNNING) {
     message = "WiFi 正在扫描、连接或恢复，请稍后再测试";
     return false;
+  }
+  if (saveOnSuccess && configuredWifiIndex(ssid) < 0) {
+    int storedCount = 0;
+    for (const WifiNet &net : config.wifiNets) storedCount += net.ssid.length() > 0;
+    if (storedCount >= WIFI_NETS_MAX) {
+      message = "已保存 5 个 WiFi，请先在管理页移除一个再添加新网络";
+      return false;
+    }
   }
   wifi_mode_t mode = WiFi.getMode();
   wifiTestJob = WifiTestJob();
@@ -342,8 +595,10 @@ bool wifiStartConnectionTest(const String &ssidValue, const String &passValue, S
   wifiTestJob.updatedAt = millis();
   wifiTestJob.targetSsid = ssid;
   wifiTestJob.targetPass = pass;
+  wifiTestJob.saveOnSuccess = saveOnSuccess;
   wifiTestJob.previousConnected = WiFi.status() == WL_CONNECTED;
   wifiTestJob.previousHadAp = mode == WIFI_AP || mode == WIFI_AP_STA;
+  wifiTestJob.previousAutoReconnect = WiFi.getAutoReconnect();
   if (wifiTestJob.previousConnected) {
     wifiTestJob.previousSsid = WiFi.SSID();
     int index = configuredWifiIndex(wifiTestJob.previousSsid);
@@ -354,10 +609,27 @@ bool wifiStartConnectionTest(const String &ssidValue, const String &passValue, S
   return true;
 }
 
+bool wifiRetrySavedNetwork(const String &ssid, String &message) {
+  int index = configuredWifiIndex(ssid);
+  if (index < 0) {
+    message = "设备没有保存该网络";
+    return false;
+  }
+  return wifiStartConnectionTest(config.wifiNets[index].ssid, config.wifiNets[index].pass, message, true);
+}
+
+bool wifiStartUsbWifiTrace(const String &ssid, const String &pass, bool legacy, String &message) {
+  if (!wifiStartConnectionTest(ssid, pass, message, true)) return false;
+  wifiTestJob.traceRequested = true;
+  wifiTestJob.legacyRequested = legacy;
+  return true;
+}
+
 String wifiConnectionTestJson() {
   const char *state = wifiTestJob.active ? "running" : (wifiTestJob.done ? "complete" : "idle");
   int progress = 0;
   if (wifiTestJob.stage == WIFI_TEST_QUEUED) progress = 10;
+  else if (wifiTestJob.stage == WIFI_TEST_SCANNING) progress = 30;
   else if (wifiTestJob.stage == WIFI_TEST_CONNECTING) progress = 55;
   else if (wifiTestJob.stage == WIFI_TEST_RESTORING) progress = 85;
   else if (wifiTestJob.done) progress = 100;
@@ -366,13 +638,30 @@ String wifiConnectionTestJson() {
   json = "{\"ok\":true,\"state\":\"" + String(state) + "\",\"active\":" +
          String(wifiTestJob.active ? "true" : "false") + ",\"done\":" +
          String(wifiTestJob.done ? "true" : "false") + ",\"success\":" +
-         String(wifiTestJob.ok ? "true" : "false") + ",\"restoreOk\":" +
+         String(wifiTestJob.ok ? "true" : "false") + ",\"saved\":" +
+         String(wifiTestJob.saved ? "true" : "false") + ",\"restoreOk\":" +
          String(wifiTestJob.restoreOk ? "true" : "false") + ",\"progress\":" +
-         String(progress) + ",\"ssid\":\"" + jsonEscape(wifiTestJob.targetSsid) +
+         String(progress) + ",\"failureReason\":" + String(wifiTestJob.failureReason) +
+         ",\"targetChannel\":" + String(wifiTestJob.targetChannel) +
+         ",\"associated\":" + String(wifiTestJob.associationReached ? "true" : "false") +
+         ",\"ssid\":\"" + jsonEscape(wifiTestJob.targetSsid) +
          "\",\"ip\":\"" + jsonEscape(wifiTestJob.targetIp) + "\",\"rssi\":" +
          String(wifiTestJob.targetRssi) + ",\"message\":\"" +
          jsonEscape(wifiTestJob.message) + "\",\"updatedAt\":" +
          String(wifiTestJob.updatedAt) + "}";
+  if (wifiTestJob.traceRequested) {
+    json.remove(json.length() - 1);
+    json += String(",\"trace\":{\"enabled\":") + (wifiTrace.enabled ? "true" : "false") +
+            ",\"legacy\":" + (wifiTestJob.legacyApplied ? "true" : "false") +
+            ",\"beacons\":" + String(wifiTrace.beacons.load()) +
+            ",\"probeReplies\":" + String(wifiTrace.probes.load()) +
+            ",\"authReplies\":" + String(wifiTrace.auth.load()) +
+            ",\"authStatus\":" + String(wifiTrace.authStatus.load()) +
+            ",\"assocReplies\":" + String(wifiTrace.assoc.load()) +
+            ",\"assocStatus\":" + String(wifiTrace.assocStatus.load()) +
+            ",\"disconnects\":" + String(wifiTrace.disconnects.load()) +
+            ",\"disconnectReason\":" + String(wifiTrace.disconnectReason.load()) + "}}";
+  }
   return json;
 }
 
@@ -420,8 +709,9 @@ bool wifiApplyStableIp(int idx);
 bool wifiConnectAll() {
   if (WiFi.getMode() != WIFI_STA) WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   WiFi.setAutoReconnect(true);
-  WiFi.setScanMethod(WIFI_FAST_SCAN);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   for (int i = 0; i < WIFI_NETS_MAX; i++) {
     if (config.wifiNets[i].ssid.length() == 0) continue;

@@ -1,4 +1,5 @@
 #include "esim_manager.h"
+#include "esim_download.h"
 #include "push.h"
 #include "modem.h"
 #include "operator_manager.h"
@@ -8,7 +9,7 @@
 namespace {
 
 constexpr const char *ISDR_AID = "A0000005591010FFFFFFFF8900000100";
-constexpr uint8_t MAX_ESIM_PROFILES = 8;
+constexpr uint8_t MAX_ESIM_PROFILES = 24;
 constexpr unsigned long SWITCH_TOTAL_TIMEOUT_MS = 480000UL;
 constexpr unsigned long LATE_REGISTRATION_TIMEOUT_MS = 120000UL;
 
@@ -23,6 +24,7 @@ struct EsimProfile {
 enum SwitchState {
   SWITCH_IDLE,
   SWITCH_POWER_OFF,
+  SWITCH_SOFT_RESET,
   SWITCH_BOOT_WAIT,
   SWITCH_WAIT_AT,
   SWITCH_CONFIGURE,
@@ -237,8 +239,8 @@ bool csimExchange(const String &apdu, String &data, uint16_t &status, String &er
   return true;
 }
 
-bool openIsdr(int &channel, String &error) {
-  if (esimCapability == ESIM_CAPABILITY_UNSUPPORTED) {
+bool openIsdr(int &channel, String &error, bool probeAgain = false) {
+  if (!probeAgain && esimCapability == ESIM_CAPABILITY_UNSUPPORTED) {
     error = "当前为实体 SIM，不支持 eSIM 卡功能";
     return false;
   }
@@ -258,8 +260,9 @@ bool openIsdr(int &channel, String &error) {
       String cla = hexByte(channelCla(ch));
       if (csimExchange(cla + "A4040010" + String(ISDR_AID), data, status, error)) {
         if ((status >> 8) == 0x61) {
-          csimExchange(cla + "C00000" + hexByte(status & 0xff), data, status, error);
-          status = 0x9000;
+          if (!csimExchange(cla + "C00000" + hexByte(status & 0xff), data, status, error)) {
+            status = 0;
+          }
         }
         if (status == 0x9000) {
           channel = ch;
@@ -276,8 +279,9 @@ bool openIsdr(int &channel, String &error) {
   }
   if (csimExchange("00A4040010" + String(ISDR_AID), data, status, error)) {
     if ((status >> 8) == 0x61) {
-      csimExchange("00C00000" + hexByte(status & 0xff), data, status, error);
-      status = 0x9000;
+      if (!csimExchange("00C00000" + hexByte(status & 0xff), data, status, error)) {
+        status = 0;
+      }
     }
     if (status == 0x9000) {
       channel = 0;
@@ -306,11 +310,12 @@ void closeChannel(int channel) {
   }
 }
 
-bool transmitApdu(int channel, const String &apdu, String &data, uint16_t &status, String &error) {
+bool transmitApdu(int channel, const String &apdu, String &data, uint16_t &status, String &error,
+                  unsigned long timeoutMs = 6000) {
   data = "";
   status = 0;
   String current = apdu;
-  for (uint8_t round = 0; round < 8; ++round) {
+  for (uint8_t round = 0; round < 32; ++round) {
     String cmd;
     const char *marker;
     if (isdrTransport == TRANSPORT_CGLA) {
@@ -320,7 +325,7 @@ bool transmitApdu(int channel, const String &apdu, String &data, uint16_t &statu
       cmd = "AT+CSIM=" + String(current.length()) + ",\"" + current + "\"";
       marker = "+CSIM:";
     }
-    String response = sendATCommand(cmd.c_str(), 6000);
+    String response = sendATCommand(cmd.c_str(), timeoutMs);
     int m = response.indexOf(marker);
     int firstQuote = m >= 0 ? response.indexOf('"', m) : -1;
     int secondQuote = firstQuote >= 0 ? response.indexOf('"', firstQuote + 1) : -1;
@@ -333,6 +338,12 @@ bool transmitApdu(int channel, const String &apdu, String &data, uint16_t &statu
     if (payload.length() < 4 || payload.length() % 2 != 0) {
       error = "eUICC APDU 响应格式错误";
       return false;
+    }
+    for (size_t i = 0; i < payload.length(); ++i) {
+      if (hexNibble(payload[i]) < 0) {
+        error = "eUICC APDU 响应格式错误";
+        return false;
+      }
     }
     String swHex = payload.substring(payload.length() - 4);
     status = static_cast<uint16_t>(strtoul(swHex.c_str(), nullptr, 16));
@@ -498,6 +509,23 @@ bool targetIsEnabled() {
 
 }  // namespace
 
+int esimOpenProvisioningChannel(String &error) {
+  int channel = -1;
+  return openIsdr(channel, error, true) ? channel : -1;
+}
+
+bool esimProvisioningApdu(int channel, const String &command, String &data,
+                          uint16_t &status, String &error) {
+  if (command.length() < 8 || channel < 0 || channel > 19) return false;
+  // Encode the actual channel, including ISO 7816 channels 4–19.
+  String apdu = hexByte(channelCla(channel)) + command.substring(2);
+  return transmitApdu(channel, apdu, data, status, error, 30000);
+}
+
+void esimCloseProvisioningChannel(int channel) {
+  closeChannel(channel);
+}
+
 void esimManagerBegin() {
   esimPrefs.begin("esim_state", true);
   bool pending = esimPrefs.getBool("pending", false);
@@ -513,13 +541,13 @@ void esimManagerBegin() {
   }
 }
 
-String esimGetEid(String &error) {
+String esimGetEid(String &error, bool allowBeforeSimReady) {
   if (eidValid) return cachedEid;
   if (esimCapability == ESIM_CAPABILITY_UNSUPPORTED) {
     error = "实体 SIM 没有 EID";
     return "";
   }
-  if (!simManagerIsReady()) {
+  if (!allowBeforeSimReady && !simManagerIsReady()) {
     error = "SIM 尚未就绪";
     return "";
   }
@@ -645,8 +673,8 @@ bool esimDeleteProfile(const String &profileId, String &message) {
   return true;
 }
 
-bool esimRefreshProfiles(String &error) {
-  if (!simManagerIsReady()) {
+bool esimRefreshProfiles(String &error, bool allowBeforeSimReady) {
+  if (!allowBeforeSimReady && !simManagerIsReady()) {
     error = "SIM 尚未就绪";
     return false;
   }
@@ -735,7 +763,7 @@ bool esimStartSwitch(const String &profileId, String &message) {
     message = "实体 SIM 没有可切换的 eSIM Profile";
     return false;
   }
-  if (!simManagerIsReady()) {
+  if (!simManagerIsReady() && !esimIsSupported()) {
     message = "SIM 尚未就绪";
     return false;
   }
@@ -815,14 +843,19 @@ bool esimStartSwitch(const String &profileId, String &message) {
   }
   // 超时、91xx 或无结果对象都可能表示命令已执行；绝不重发，重置后以列表状态为准。
   modemReady = false;
-  // Withdraw the old Profile and ICCID before power-cycling. Any SMS received
+  // Withdraw the old Profile and ICCID before resetting the modem. Any SMS received
   // during recovery must never inherit receiver metadata from the old Profile.
   simManagerInvalidate();
-  pinMode(MODEM_EN_PIN, OUTPUT);
-  digitalWrite(MODEM_EN_PIN, LOW);
-  setPhase("radio_off", transmitted ? "请求已接受，正在重置 SIM 与模组" : "响应不确定，正在重置后核对实际状态");
+  if (detectedModemFamily == "ML307Y") {
+    setPhase("sim_reset", "正在通过 AT 软重启模组并核对 Profile");
+    switchState = SWITCH_SOFT_RESET;
+  } else {
+    pinMode(MODEM_EN_PIN, OUTPUT);
+    digitalWrite(MODEM_EN_PIN, LOW);
+    setPhase("radio_off", transmitted ? "请求已接受，正在重置 SIM 与模组" : "响应不确定，正在重置后核对实际状态");
+    switchState = SWITCH_POWER_OFF;
+  }
   savePending(true, job.targetId, job.phase);
-  switchState = SWITCH_POWER_OFF;
   message = "切换任务已创建";
   return true;
 }
@@ -835,6 +868,11 @@ void esimManagerLoop() {
   unsigned long now = millis();
 
   switch (switchState) {
+    case SWITCH_SOFT_RESET:
+      sendATCommand("AT+CFUN=1,1", 3000);
+      setPhase("sim_reset", "已请求模组软重启，正在等待 AT 端口恢复");
+      switchState = SWITCH_BOOT_WAIT;
+      break;
     case SWITCH_POWER_OFF:
       if (now - job.phaseAt >= 1500) {
         digitalWrite(MODEM_EN_PIN, HIGH);
@@ -979,7 +1017,7 @@ void esimManagerLoop() {
 }
 
 bool esimIsBusy() {
-  return job.active || switchState != SWITCH_IDLE;
+  return job.active || switchState != SWITCH_IDLE || esimDownloadActive();
 }
 
 String esimActiveProfileLabel() {

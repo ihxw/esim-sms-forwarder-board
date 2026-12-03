@@ -2,6 +2,7 @@
 
 #include "auth.h"
 #include "config.h"
+#include "esim_download.h"
 #include "esim_manager.h"
 #include "health_policy.h"
 #include "modem.h"
@@ -251,7 +252,7 @@ void handleApiSmsClear() {
 
 void handleApiEsimProfiles() {
   if (!authRequire()) return;
-  if (!simManagerIsReady()) {
+  if (!simManagerIsReady() && !esimIsSupported()) {
     sendJsonResponse(200, esimProfilesJson());
     return;
   }
@@ -265,7 +266,7 @@ void handleApiEsimProfiles() {
   }
   if (!esimProfilesLoaded() && !esimIsBusy()) {
     String error;
-    if (!esimRefreshProfiles(error)) {
+    if (!esimRefreshProfiles(error, true)) {
       if (esimCapabilityKnown() && !esimIsSupported()) {
         sendJsonResponse(200, esimProfilesJson());
         return;
@@ -279,18 +280,14 @@ void handleApiEsimProfiles() {
 
 void handleApiEsimRefresh() {
   if (!authRequireCsrf()) return;
-  if (!simManagerIsReady()) {
-    sendJsonResponse(409, "{\"ok\":false,\"error\":\"sim_not_ready\",\"message\":\"SIM 尚未就绪\"}");
-    return;
-  }
   if (modemIsBusy()) {
     sendJsonResponse(409, "{\"ok\":false,\"error\":\"modem_busy\",\"message\":\"模组正在处理其他通信，请稍后重试\"}");
     return;
   }
   esimManagerResetCapability();
   String error;
-  if (!esimRefreshProfiles(error)) {
-    if (esimCapabilityKnown() && !esimIsSupported()) {
+  if (!esimRefreshProfiles(error, true)) {
+    if (simManagerIsReady() && esimCapabilityKnown() && !esimIsSupported()) {
       sendJsonResponse(200, esimProfilesJson());
       return;
     }
@@ -302,7 +299,7 @@ void handleApiEsimRefresh() {
 
 void handleApiEsimSwitch() {
   if (!authRequireCsrf()) return;
-  if (!simManagerIsReady()) {
+  if (!simManagerIsReady() && !esimIsSupported()) {
     sendJsonResponse(409, "{\"ok\":false,\"error\":\"sim_not_ready\",\"message\":\"SIM 尚未就绪\"}");
     return;
   }
@@ -326,7 +323,7 @@ void handleApiEsimSwitch() {
 
 void handleApiEsimEid() {
   if (!authRequire()) return;
-  if (!simManagerIsReady()) {
+  if (!simManagerIsReady() && !esimIsSupported()) {
     sendJsonResponse(200, "{\"ok\":true,\"eid\":\"\"}");
     return;
   }
@@ -339,7 +336,7 @@ void handleApiEsimEid() {
     return;
   }
   String error;
-  String eid = esimGetEid(error);
+  String eid = esimGetEid(error, true);
   if (!eid.length()) {
     if (esimCapabilityKnown() && !esimIsSupported()) {
       sendJsonResponse(200, "{\"ok\":true,\"supported\":false,\"mode\":\"physical\",\"eid\":\"\",\"message\":\"实体 SIM 没有 EID\"}");
@@ -372,6 +369,25 @@ void handleApiEsimDelete() {
     return;
   }
   sendJsonResponse(200, "{\"ok\":true,\"message\":\"Profile 已删除\"}");
+}
+
+void handleApiEsimDownloadStatus() {
+  if (!authRequire()) return;
+  sendJsonResponse(200, esimDownloadJson());
+}
+
+void handleApiEsimDownloadStart() {
+  if (!authRequireCsrf()) return;
+  if (esimDownloadActive()) {
+    sendJsonResponse(409, "{\"ok\":false,\"message\":\"已有 Profile 安装任务正在执行\"}");
+    return;
+  }
+  String error;
+  if (!esimStartDownload(server.arg("activationCode"), server.arg("confirmationCode"), error)) {
+    sendJsonResponse(400, "{\"ok\":false,\"message\":\"" + jsonEscape(error) + "\"}");
+    return;
+  }
+  sendJsonResponse(202, esimDownloadJson());
 }
 
 void handleApiOperatorGet() {
@@ -510,6 +526,10 @@ void handleApiWifiTestGet() {
 
 void handleApiReboot() {
   if (!authRequireCsrf()) return;
+  if (esimDownloadActive()) {
+    sendJsonResponse(409, "{\"ok\":false,\"message\":\"请等待 Profile 安装完成\"}");
+    return;
+  }
   sendJsonResponse(200, "{\"ok\":true,\"message\":\"设备正在重启，约 40 秒后恢复\"}");
   delay(800);
   ESP.restart();
@@ -545,6 +565,10 @@ void handleApiPushTest() {
 
 void handleApiFactoryReset() {
   if (!authRequireCsrf()) return;
+  if (esimDownloadActive()) {
+    sendJsonResponse(409, "{\"ok\":false,\"message\":\"请等待 Profile 安装完成\"}");
+    return;
+  }
   sendJsonResponse(200, "{\"ok\":true,\"message\":\"正在恢复出厂设置，设备即将重启并开启配置热点\"}");
   delay(800);
   preferences.begin("sms_config", false);
@@ -617,6 +641,10 @@ void handleApiOtaStatus() {
 
 void handleApiOtaCheck() {
   if (!authRequireCsrf()) return;
+  if (esimDownloadActive()) {
+    sendJsonResponse(409, "{\"ok\":false,\"message\":\"请等待 Profile 安装完成\"}");
+    return;
+  }
   String error;
   if (!otaManagerQueueCheck(error)) {
     sendJsonResponse(409, "{\"ok\":false,\"message\":\"" + jsonEscape(error) + "\"}");
@@ -869,6 +897,8 @@ void registerApiRoutes() {
   server.on("/api/esim/switch", HTTP_POST, handleApiEsimSwitch);
   server.on("/api/esim/eid", HTTP_GET, handleApiEsimEid);
   server.on("/api/esim/delete", HTTP_POST, handleApiEsimDelete);
+  server.on("/api/esim/download", HTTP_GET, handleApiEsimDownloadStatus);
+  server.on("/api/esim/download", HTTP_POST, handleApiEsimDownloadStart);
   server.on("/api/operator", HTTP_GET, handleApiOperatorGet);
   server.on("/api/operator/scan", HTTP_POST, handleApiOperatorScan);
   server.on("/api/operator/select", HTTP_POST, handleApiOperatorSelect);

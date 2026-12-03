@@ -98,7 +98,8 @@ String sendATCommand(const char* cmd, unsigned long timeout) {
   unsigned long start = millis();
   String resp = "";
   while (millis() - start < timeout) {
-    if (Serial1.available()) {
+    const bool received = Serial1.available() > 0;
+    if (received) {
       char c = Serial1.read();
       resp += c;
       dispatchSerial1Byte(c, false);
@@ -110,7 +111,7 @@ String sendATCommand(const char* cmd, unsigned long timeout) {
             char trailing = static_cast<char>(Serial1.read());
             resp += trailing;
             dispatchSerial1Byte(trailing, false);
-          }
+          } else delay(1);
           server.handleClient();
         }
         endModemTransaction();
@@ -118,6 +119,7 @@ String sendATCommand(const char* cmd, unsigned long timeout) {
       }
     }
     server.handleClient();
+    if (!received) delay(1);
   }
   endModemTransaction();
   return resp;
@@ -158,13 +160,26 @@ void modemInit() {
   checkSerial1URC();
 
   bool atReady = false;
-  for (uint8_t attempt = 0; attempt < 12; ++attempt) {
-    if (sendATandWaitOK("AT", 1000)) {
+  for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+    if (sendATandWaitOK("AT", 500)) {
       atReady = true;
       break;
     }
-    logCaptureLn(String("AT未响应，重试..."));
-    blink_short(250);
+    blink_short(150);
+  }
+  if (!atReady) {
+    // Boards with a pull-down on MODEM_EN_PIN (GPIO5) leave the modem powered
+    // off after a cold boot until EN is driven HIGH.
+    modemPowerCycle();
+    while (Serial1.available()) Serial1.read();
+    for (uint8_t attempt = 0; attempt < 12; ++attempt) {
+      if (sendATandWaitOK("AT", 1000)) {
+        atReady = true;
+        break;
+      }
+      logCaptureLn(String("AT未响应，重试..."));
+      blink_short(250);
+    }
   }
   if (!atReady) {
     logCaptureLn(String("⚠️ 模组在限定次数内未响应，网页保持可用"));

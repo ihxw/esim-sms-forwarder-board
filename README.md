@@ -1,138 +1,256 @@
-# SMS Forwarder Board
+# eSIM SMS Forwarder Board
 
-面向 ESP32-C3 与 ML307 系列蜂窝模组的短信网关固件、Web 管理台和 Windows 批量量产工具。
+面向 **ESP32-C3** 与 **ML307 系列 4G 模组** 的短信转发网关固件、Web 管理台与 USB 工具链，在原有短信转发与 eSIM 切卡能力基础上，完整实现了**设备端独立向小白卡（可写 eUICC）下载并写入 eSIM Profile（SGP.22）**的功能。
 
-这是由 [sukiyra](https://github.com/sukiyra) 独立维护和发布的工程仓库，GitHub 仓库本身不是 Fork。固件、管理台、设备自检协议、版本发布和量产流程在同一个仓库维护。
+仓库地址：[https://github.com/ihxw/esim-sms-forwarder-board](https://github.com/ihxw/esim-sms-forwarder-board)
 
-## 主要能力
+> 本仓库基于 [sukiyra/sms-forwarder-board](https://github.com/sukiyra/sms-forwarder-board)（v1.6.5）扩展开发，保留原有硬件设计、量产工具与开源许可声明，详细来源见 [NOTICE](NOTICE)。
 
-- 自动识别 ML307A、ML307C、ML307R、ML307Y，并按模组能力选择短信上报方式。
-- 国内版 ML307C 可在移动、联通、电信网络注册；本产品的短信收发只承诺中国移动和中国联通，电信网络仍可用于数据连接但界面会明确标记短信不可用。
-- 支持实体 SIM 与 eSIM/eUICC；白卡初始化错误会自动容错，首页分别显示卡识别、短信配置和蜂窝注册状态。
-- 接收和主动发送短信；短信使用固定 50 条循环存储，不会无限占用 Flash。
-- 支持企业微信、飞书、Bark、电子邮件、钉钉、PushPlus、Server 酱、Gotify、Telegram 及自定义 HTTP 推送。
-- 可扫描运营商、严格手动选网和恢复自动选网；目标网络拒绝时自动恢复可用网络。
-- 初始化引导自动扫描附近 Wi-Fi，可选择网络、输入密码并在保存前测试连接；系统设置中也可随时更换主备网络。
-- Wi-Fi 断线时自动保活并轮询主备网络；持续无法恢复会自动开启 `sms-forwarder` 热点进入手动配网。
-- 人可读通知统一显示北京时间；开放 API 与本地记录继续使用 UTC ISO-8601，便于程序可靠解析和排序。
-- 响应式 Web 管理台，适配手机、普通桌面和超宽屏；仪表盘并列显示蜂窝与 Wi-Fi 五级信号图，跨页面保留 OTA、选网、切卡和短信发送进度。
-- 设备健康面板实时显示堆内存占用、启动以来最低余量、最大连续内存块、碎片率、LittleFS 占用、运行时间和上次复位原因；低内存、严重碎片或存储异常会标红。
-- Windows 量产工具支持在线选择 GitHub Release 版本、多串口并行烧录和逐台验收。
-- Windows 局域网发现工具可自动列出同网段设备，并一键打开对应管理页面。
-- 支持从 GitHub Releases 在线检查和安装 OTA 更新；通过资产 API 绕过部分网络对 GitHub 下载页的连接限制，分段下载时持续回报字节数和进度，并使用双应用分区、HTTPS 证书校验、SHA-256 校验与启动失败自动回滚。
-- 每台设备输出 CSV 与 JSON 量产记录，不记录短信正文、Wi-Fi 密码或推送密钥。
+---
 
-## 下载与烧录
+## 核心特性
 
-打开仓库的 [Releases](https://github.com/sukiyra/sms-forwarder-board/releases)，每个版本提供三个压缩包和一个 OTA 固件：
+### 1. 设备端 eSIM / 小白卡 Profile 写入与管理（SGP.22）
+- **无需手机或专用读卡器**：ESP32-C3 通过 Wi-Fi 直连运营商 SM-DP+ 服务器，经板载 ML307 模组将 Profile 直接写入插入卡槽的可写 eUICC（小白卡），并在安装完成后自动向运营商回传安装回执（Notification）。
+- **双格式激活码支持**：
+  - 原生 `LPA:1$<SM-DP+ 域名>$<MatchingID>` 字符串；
+  - Apple eSIM 通用链接（`https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA:1$...`），自动提取并 URL 解码 `carddata`。
+- **完整 GSMA TLS 证书校验**：
+  - 内置 ESP-IDF `esp_crt_bundle` 格式的官方 **GSMA RSP2 Root CI1** 根证书，并支持自动回退到标准 WebPKI 根证书包；
+  - 通过 `mbedtls_x509_crt_parse_der_with_ext_cb` 兼容 GSMA SGP.22 根证书中标记为 `critical` 的 `Certificate Policies`（OID `2.5.29.32`）扩展，全程不关闭 TLS 校验。
+- **低内存流式下载与分块写入**：
+  - `getBoundProfilePackage` 阶段边接收 HTTPS 响应边流式解码 Base64 并落盘至 LittleFS（不足时自动溢出到内存尾部缓冲）；
+  - 安装阶段按 ASN.1 DER TLV 顺序流式分块发送 APDU 至 eUICC，解决 ESP32-C3 堆内存受限导致的大 Profile OOM 问题。
+- **eUICC 通道三级兼容与多 Profile 管理**：
+  - 自动在 `AT+CCHO`/`AT+CGLA`、逻辑通道 `AT+CSIM`、基础通道 `AT+CSIM` 之间降级适配，支持最多 32 轮 `0x61` 分段响应读取；
+  - 支持读取 EID、列出最多 24 个已安装 Profile、一键切换启用（`ML307Y` 走 `AT+CFUN=1,1` 软重启，其余型号走 EN 硬复位）以及删除未启用的 Profile。
+- **Web + USB 双入口**：既可在网页管理台操作，也可通过 `tools/esim_usb.py` 在 USB 串口直接探测 EID、查看 Profile、单条或批量写入。
 
-- `sms-forwarder-firmware-vX.Y.Z.zip`：带 SHA-256 清单的 ESP32-C3 固件。
-- `sms-forwarder-production-tool-windows-vX.Y.Z.zip`：Windows 单文件量产工具与 `esptool.exe`。
-- `sms-forwarder-lan-scanner-windows-vX.Y.Z.zip`：自动发现局域网设备并打开管理台。
-- `sms-forwarder-ota-vX.Y.Z.bin`：设备在线升级使用的应用镜像。
+### 2. 蜂窝模组与短信网关
+- **自动识别模组**：支持 `ML307A`、`ML307C`、`ML307R`、`ML307Y`，按模组能力自动选择直推（`+CMT`）或存储（`+CMTI`）上报模式。
+  - 国内版 `ML307C` 短信能力仅承诺中国移动和中国联通，电信网络可用于数据注册但界面会明确提示短信不可用。
+- **冷启动自动上电拉起**：`modemInit()` 启动时先快速探测 `AT`，若模组未上电（例如带 `MODEM_EN` 下拉电阻的硬件冷启动），自动通过 GPIO5 执行上电复位并重试初始化。
+- **完整短信链路**：PDU 编解码、最多 10 段长短信自动拼合、LittleFS 固定 50 条循环收件箱、网页主动发短信、黑名单过滤、定时任务与管理员短信指令。
+- **多通道推送**：支持企业微信、飞书、钉钉、Bark、Telegram、Gotify、PushPlus、Server 酱、SMTP 邮件、通用 POST JSON / GET 及自定义模板（最多 5 个通道 + 邮件）。
+- **运营商选网**：支持异步扫描附近网络、严格手动选网（目标拒绝时自动恢复原网络）与恢复自动选网。
 
-普通用户只需下载 Windows 工具包并解压：
+### 3. Wi-Fi 连接、运维与量产
+- **稳定配网与保活**：支持最多 5 组主备 Wi-Fi 自动切换、持续断线自动恢复 `sms-forwarder` 配网热点，并提供 USB 串口配网脚本 `tools/wifi_usb.py`。
+- **ESP32-C3 射频兼容优化**：在连接阶段设置 `WIFI_POWER_8_5dBm`，避免 ESP32-C3 SuperMini 在近距离或模组同时工作时出现认证超时（原因码 2）。
+- **管理台与运维工具**：响应式 Web 管理台（支持手机/桌面/超宽屏）、实时健康监控（堆内存、最低余量、碎片率、LittleFS、复位原因）、双分区安全 OTA（HTTPS + SHA-256 + 失败自动回滚）、局域网发现工具及 Windows 批量量产工具。
 
-1. 双击 `sms-forwarder-production-tool.exe`。
-2. 在“GitHub 版本”中选择要烧录的版本。
-3. 插入一块或多块设备，点击“刷新串口”。
-4. 选择设备后开始烧录。
-5. 只把显示 `PASS` 的设备作为通过品。
-
-在线固件会缓存在 `%LOCALAPPDATA%\SMS Forwarder Production Tool\firmware`。工具会验证 Release 压缩包结构、清单版本和每个镜像的 SHA-256；断网时可以切换到本地固件目录。
-
-## 局域网设备发现
-
-升级到 v1.6.0 或更高版本后，解压并运行 `sms-forwarder-lan-scanner.exe`。工具会扫描电脑的 IPv4 局域网，列出设备 IP、固件版本、模组型号、OTA 能力、MAC 和设备 ID；双击设备即可打开管理台。
-
-发现协议使用 UDP 37888 和每次扫描生成的随机 nonce。设备只回应同一子网请求，并限制回复频率。报文不包含手机号、ICCID、短信、Wi-Fi 密码、登录密码或推送密钥。路由器开启 AP 隔离或访客网络隔离时，设备之间无法互相发现。
+---
 
 ## 支持的硬件
 
 | 部件 | 要求 |
 | --- | --- |
 | 主控 | ESP32-C3，4 MB Flash |
-| 开发板配置 | MakerGO ESP32 C3 SuperMini |
+| 开发板配置 | MakerGO ESP32 C3 SuperMini (`esp32:esp32:makergo_c3_supermini`) |
 | 蜂窝模组 | ML307A / ML307C / ML307R / ML307Y AT 固件 |
-| 串口 | ESP32 GPIO3 → ML307 RX；GPIO4 ← ML307 TX |
-| 模组使能 | ESP32 GPIO5 → ML307 EN |
-| 供电 | 需满足模组发射瞬时电流，主控与模组共地 |
+| 串口映射 | ESP32 GPIO3 → ML307 RX；GPIO4 ← ML307 TX（115200 8N1） |
+| 模组使能 | ESP32 GPIO5 → ML307 EN（高电平使能） |
+| 状态指示灯 | ESP32 GPIO8 |
+| 供电 | 推荐 5 V / 2 A，主控与模组共地 |
 
-不同 ML307 完整料号支持的频段和运营商不同。固件能够适配 AT 指令差异，但不能为硬件增加缺失的射频频段。采购和量产前必须按完整丝印、模组规格书、SIM 套餐及当地网络实测。
+开源 PCB 原理图、BOM 与装配验证说明见 [hardware/README.md](hardware/README.md)。
 
-## 首次启动
+---
 
-设备没有可用 Wi-Fi 配置时会开启 `sms-forwarder` 配置热点。连接后访问 `http://192.168.4.1`，初始化引导会自动扫描附近网络；选择 Wi-Fi、输入密码并完成连接测试后保存。设备接入局域网后，通过路由器分配的 IP 打开管理台。
+## 快速上手
 
-运行期间断线时，设备先使用 ESP32 自动重连保活。持续 2 分钟仍未恢复会按顺序非阻塞尝试最多 5 个已保存网络，每个网络最多等待 12 秒；全部失败后自动恢复 `sms-forwarder` 配置热点。此时重新连接热点即可修改 Wi-Fi，不需要清空其他系统配置。
+### 1. 首次配网
 
-默认管理员账号为 `admin`，初始密码为 `admin123`。首次登录后请立即在“系统设置”中修改密码。管理页面使用局域网 HTTP，不应直接映射到公网。
+**方式 A：热点配网**
+1. 设备无可用 Wi-Fi 时会自动开启 `sms-forwarder` 热点。
+2. 连接热点后浏览器访问 `http://192.168.4.1`，扫描并测试连接 2.4 GHz Wi-Fi 后保存。
+3. 默认管理员账号 `admin`，初始密码 `admin123`（首次登录后请立即在“系统设置”修改）。
 
-## 手动编译
+**方式 B：Linux USB 串口配网**
+将 ESP32 通过 USB 连接到 Linux 主机（默认 `/dev/ttyACM0`，可用 `--port` 指定）：
 
-需要 Arduino CLI、ESP32 Arduino Core 3.3.11，以及以下库：
+```bash
+# 查看当前 Wi-Fi 连接与管理地址
+python3 tools/wifi_usb.py status
 
-- `pdulib@0.5.11`
-- `ReadyMail@0.4.2`
-- `ArduinoJson@7.4.2`
+# 扫描设备周围 2.4 GHz Wi-Fi
+python3 tools/wifi_usb.py scan
 
-PowerShell：
+# 交互式配置并测试 Wi-Fi（连接成功后保存）
+python3 tools/wifi_usb.py connect
+```
+
+> 若提示串口无权限，请将用户加入 `dialout` 组或使用 `sg dialout -c 'python3 tools/wifi_usb.py status'`。
+
+---
+
+### 2. 写入与管理 eSIM Profile（小白卡）
+
+前置条件：设备已连上可访问公网的 Wi-Fi、已完成 NTP 时间同步，且卡槽已插入支持 SGP.22 的可写 eUICC（小白卡）。
+
+#### 方式 A：Web 管理台写入
+1. 打开设备管理地址（如 `http://192.168.1.105`），进入 **SIM 管理 → 安装 eSIM Profile**。
+2. 粘贴 `LPA:1$...` 激活码或 `https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA:1$...` 链接；如运营商要求确认码，一并填写。
+3. 点击 **下载并安装**，等待进度完成。
+4. 安装完成后在 **Profile 列表** 中选择对应 Profile 点击切换启用。
+
+#### 方式 B：USB 串口命令行工具（`tools/esim_usb.py`）
+
+```bash
+# 1. 探测模组状态、Wi-Fi、时钟与小白卡 EID
+python3 tools/esim_usb.py probe
+
+# 2. 读取小白卡中已安装的 Profile 列表
+python3 tools/esim_usb.py profiles
+
+# 3. 写入单个 eSIM（支持 Apple 链接或 LPA:1$ 字符串，-v 显示设备实时阶段日志）
+python3 tools/esim_usb.py -v download "https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA:1$smdp.example.com$MATCHING-ID"
+
+# 如需确认码：
+python3 tools/esim_usb.py -v download "LPA:1$smdp.example.com$MATCHING-ID" --confirm 123456
+
+# 4. 批量写入（支持传入多个链接或 @links.txt；--stop-on-success 表示成功写入一条后停止）
+python3 tools/esim_usb.py -v batch --stop-on-success @links.txt
+
+# 5. 如需手动硬重启蜂窝模组
+python3 tools/esim_usb.py modem-reset
+```
+
+#### USB 串口控制协议（115200 8N1）
+
+设备 USB 串口除保留原生 AT 透传外，提供以下结构化指令：
+
+| 指令 | 响应前缀 | 说明 |
+| --- | --- | --- |
+| `FACTORY STATUS` | `@@FACTORY:` | 查询芯片、OTA 分区、模组型号、SIM 与网络状态 |
+| `FACTORY WIFI STATUS` / `SCAN` / `SCAN STATUS` | `@@WIFI:` | 查询 Wi-Fi 状态与扫描周边网络 |
+| `FACTORY WIFI CONNECT <ssid_hex> <pass_hex\|->` | `@@WIFI:` | 测试并保存 Wi-Fi 配置 |
+| `FACTORY ESIM` | `@@ESIM_PROBE:` | 探测 eUICC EID、Profile 可读性、Wi-Fi 与时钟状态 |
+| `FACTORY ESIM PROFILES` | `@@ESIM_PROFILES:` | 刷新并返回 eUICC 内全部 Profile JSON |
+| `FACTORY ESIM DOWNLOAD <lpa_or_url> [confirm]` | `@@ESIM_DL:` | 启动异步 eSIM 下载与写入任务 |
+| `FACTORY ESIM STATUS` | `@@ESIM_DL:` | 查询当前写入阶段、已下载字节数与结果 |
+| `FACTORY MODEM RESET` | `@@MODEM_RESET:` | 通过 `MODEM_EN_PIN` 硬重启蜂窝模组 |
+
+---
+
+## 手动编译与烧录
+
+### 环境依赖
+- [Arduino CLI](https://arduino.github.io/arduino-cli/)
+- `esp32:esp32@3.3.11`（安装地址：`https://espressif.github.io/arduino-esp32/package_esp32_index.json`）
+- Arduino 第三方库：
+  - `pdulib@0.5.11`
+  - `ReadyMail@0.4.2`
+  - `ArduinoJson@7.4.2`
+
+### 安装依赖（Linux / macOS）
+
+```bash
+arduino-cli config init
+arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli core update-index
+arduino-cli core install esp32:esp32@3.3.11
+arduino-cli lib install "pdulib@0.5.11" "ReadyMail@0.4.2" "ArduinoJson@7.4.2"
+```
+
+### 编译固件
+
+> **重要**：编译时必须传入 `compiler.c.elf.extra_flags=-Wl,--wrap=mbedtls_x509_crt_parse_der`，以启用 GSMA SGP.22 证书 `2.5.29.32` critical 扩展兼容封装；同时保留 `upload.maximum_size=1966080` 以匹配双 OTA 分区。
+
+**Linux / macOS（Bash）：**
+
+```bash
+arduino-cli compile \
+  --fqbn esp32:esp32:makergo_c3_supermini \
+  --build-property upload.maximum_size=1966080 \
+  --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=mbedtls_x509_crt_parse_der" \
+  --output-dir ./build/esim-profile-import \
+  ./code
+```
+
+**Windows（PowerShell）：**
 
 ```powershell
 arduino-cli compile `
   --fqbn esp32:esp32:makergo_c3_supermini `
   --build-property upload.maximum_size=1966080 `
+  --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=mbedtls_x509_crt_parse_der" `
   --output-dir .\build `
   .\code
 ```
 
-仓库内的 `code/partitions.csv` 定义 4 MB Flash 双应用分区：`app0` 与 `app1` 各 1,920 KB，并保留 NVS、OTA 状态、128 KB LittleFS 短信存储和 64 KB 崩溃转储分区。不要用 Arduino 菜单中的单应用分区覆盖它。
+### 烧录到 ESP32-C3
 
-## 在线 OTA
+- **首次完整烧录**（写入引导程序、分区表与固件）：
 
-在“系统设置 → 在线固件升级”中检查并安装正式版。设备只接受本仓库最新 GitHub Release 中名称为 `sms-forwarder-ota-vX.Y.Z.bin` 的资产，并验证以下条件：
-
-- HTTPS 证书链有效，设备时间已通过 NTP 同步。
-- 目标版本高于当前版本，不允许在线降级。
-- 文件名称、Content-Length、Release 资产大小和备用分区容量一致。
-- 下载完成后的 SHA-256 与 GitHub Release 资产摘要一致。
-- ESP32 镜像头和写入完整性通过 Update/bootloader 校验。
-
-固件始终写入非活动分区。下载中断、摘要不符或写入失败不会切换启动分区；新版本首次启动必须完成配置、WiFi、Web 服务和模组初始化，之后才会确认镜像。此前发生崩溃或看门狗复位时，bootloader 会回滚到旧版本。
-
-短信记录固定为 50 条循环存储，系统日志固定为 80 条且每条最多 320 字节，运营商扫描、长短信和任务队列也使用固定容量。管理台的健康面板会保留 ESP32 自启动以来的最低空闲堆指标，用于发现缓慢泄漏；量产和长期运行仍应使用实际电源、SIM 与网络做持续老化测试。
-
-从旧分区升级时，必须先用当前量产包通过 USB 完整烧录一次分区表。只写入应用 BIN 或从已装在旧分区上的 v1.6.3 在线升级，都会保留旧分区表，无法创建 LittleFS；管理台会明确显示“分区需迁移”。完成这次迁移后，后续版本可直接在线升级。需要保留现有配置时，在量产工具中关闭“全片擦除”；NVS 地址保持不变。
-
-## 量产工具命令行
-
-```powershell
-# 查询 GitHub 可烧录版本
-python .\factory\production_tool.py --list-versions
-
-# 选择指定 Release，并烧录所有自动识别的 ESP32 串口
-python .\factory\production_tool.py --all --version v1.6.0 --require-sim --require-network
-
-# 使用最新 Release，保留设备已有配置
-python .\factory\production_tool.py --ports COM3 --version latest --keep-data
-
-# 只运行工厂自检
-python .\factory\production_tool.py --ports COM3 --skip-flash --require-sim --require-network
+```bash
+esptool --chip esp32c3 --port /dev/ttyACM0 --baud 460800 \
+  write-flash -z --flash-mode dio --flash-freq 80m --flash-size 4MB \
+  0x0 ./build/esim-profile-import/code.ino.merged.bin
 ```
 
-更多操作见 [量产工具说明](factory/README.md)。协议与模块结构见 [开发文档](dev_doc/README.md)。
+- **仅更新应用分区（保留 NVS Wi-Fi / 密码 / LittleFS 数据）**：
+  先通过 `FACTORY STATUS` 确认当前运行槽位（`app0` 为 `0x10000`，`app1` 为 `0x1F0000`），写入对应偏移即可，例如更新 `app1`：
 
-## 发布流程
+```bash
+esptool --chip esp32c3 --port /dev/ttyACM0 --baud 460800 \
+  --before default-reset --after hard-reset \
+  write-flash -z --flash-mode dio --flash-freq 80m --flash-size 4MB \
+  0x1F0000 ./build/esim-profile-import/code.ino.bin
+```
 
-推送 `v*` 标签会自动执行：
+### Flash 分区布局（[code/partitions.csv](code/partitions.csv)）
 
-1. Python 与 C++ 测试。
-2. 嵌入式 JavaScript 语法检查。
-3. ESP32-C3 固件编译。
-4. 固件清单、USB 烧录 ZIP 与 OTA 应用镜像打包。
-5. Windows 单文件量产工具和局域网发现工具构建。
-6. 创建 GitHub Release 并上传固件包、OTA 镜像、量产工具和局域网发现工具。
+| 分区 | 偏移 | 大小 | 用途 |
+| --- | --- | --- | --- |
+| `nvs` | `0x9000` | 20 KB | Wi-Fi、账号与推送配置 |
+| `otadata` | `0xE000` | 8 KB | OTA 启动槽选择与回滚状态 |
+| `app0` | `0x10000` | 1,920 KB | 应用槽 0 |
+| `app1` | `0x1F0000` | 1,920 KB | 应用槽 1 |
+| `spiffs` | `0x3D0000` | 128 KB | LittleFS（50 条短信存储 + eSIM BPP 流式暂存） |
+| `coredump` | `0x3F0000` | 64 KB | 崩溃转储 |
 
-## 许可证与来源
+---
 
-固件、Web 管理台和量产工具使用 [MIT License](LICENSE)。新仓库由 sukiyra 独立维护；早期 MIT 代码的版权声明和来源记录保存在 [NOTICE](NOTICE) 中。提交修复和功能前请确保不包含 SIM 完整 ICCID、手机号、Wi-Fi 密码或推送密钥。
+## 目录结构
+
+```text
+├── code/                      # ESP32-C3 固件源码
+│   ├── code.ino               # 主入口与任务调度
+│   ├── esim_download.*        # SGP.22 eSIM 下载、GSMA TLS 与流式安装状态机
+│   ├── esim_manager.*         # eUICC 通道管理、EID/Profile 列表、切卡与删卡
+│   ├── src/sgp22/             # 精简适配版 libeuicc（ES9+ / ES10b / DER 流式解析）
+│   ├── modem.* / modem_profile.* # ML307 系列识别、供电复位与 AT 通信
+│   ├── factory_serial.*       # USB 串口控制协议（配网、eSIM、自检、AT 透传）
+│   ├── api_handlers.* / web_handlers.* / web_html.* # Web 管理台与 REST API
+│   ├── sms_process.* / sms_store.* / push.* # 短信收发、持久化与多通道推送
+│   └── partitions.csv         # 4 MB 双 OTA + LittleFS 分区表
+├── tools/
+│   ├── esim_usb.py            # Linux USB 串口 eSIM 探测与写入工具
+│   └── wifi_usb.py            # Linux USB 串口 Wi-Fi 配网工具
+├── factory/                   # Windows 批量量产工具、局域网扫描器与打包脚本
+├── hardware/                  # KiCad 10 硬件工程、BOM、Gerber 与装配指南
+├── tests/                     # C++ 策略单元测试
+└── dev_doc/                   # 架构说明、接口文档与排障记录
+```
+
+---
+
+## 测试与 CI
+
+运行 Python 单元测试：
+
+```bash
+python3 -m unittest discover -s factory/tests -v
+```
+
+GitHub Actions 工作流（[.github/workflows/build.yml](.github/workflows/build.yml) 与 [.github/workflows/release.yml](.github/workflows/release.yml)）会自动执行 Python/C++ 单元测试、嵌入式前端 JS 语法检查、ESP32-C3 固件编译以及量产包构建。
+
+---
+
+## 许可证与版权说明
+
+- 主仓库固件、Web 管理台与工具脚本采用 **MIT License**（见 [LICENSE](LICENSE)）。
+- `code/src/sgp22/` 目录下的 `libeuicc` 源码来自 [lpac v2.3.0](https://github.com/estkme-group/lpac/tree/v2.3.0/euicc)，单独采用 **LGPL-2.1-only** 许可（完整协议见 [code/src/sgp22/LICENSE](code/src/sgp22/LICENSE)）。
+- `hardware/` 下的硬件源文件与制造资料采用 **CERN-OHL-P-2.0**（见 [hardware/LICENSE-CERN-OHL-P-2.0.txt](hardware/LICENSE-CERN-OHL-P-2.0.txt)）。
+- 早期上游来源与版权声明完整保留在 [NOTICE](NOTICE) 中。提交代码前请勿包含真实 SIM ICCID、EID、激活码、手机号、Wi-Fi 密码或推送密钥。

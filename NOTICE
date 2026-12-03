@@ -10,4 +10,15 @@ Earlier public projects that informed the code base include:
 - https://github.com/arickxuan/sms_forwarding
 - https://github.com/Tianmoy/sms_forwarding
 
-All modifications and new components remain available under the MIT License.
+Project code is available under the MIT License. The libeuicc sources in
+code/src/sgp22 are licensed separately under LGPL-2.1-only. The original
+license text is included in that directory.
+
+libeuicc from lpac v2.3.0 (c2fcf5e4b21c712d54e35a11da2ad9ad134fb821)
+https://github.com/estkme-group/lpac/tree/v2.3.0/euicc
+Copyright (c) 2023–2025 ESTKME TECHNOLOGY LIMITED, Hong Kong
+
+This port uses ESP-IDF's cJSON and includes changes for bounded memory use,
+explicit installation-result checks, and ESP32 toolchain compatibility.
+The source and the Arduino build instructions in README.md allow rebuilding
+the firmware with a modified libeuicc.

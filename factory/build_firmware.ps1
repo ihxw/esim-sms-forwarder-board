@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$ArduinoCli = '',
   [string]$ConfigFile = ''
 )
@@ -33,6 +33,7 @@ New-Item -ItemType Directory -Force -Path $buildDir, $distDir | Out-Null
 $arguments = @(
   'compile', '--fqbn', 'esp32:esp32:makergo_c3_supermini',
   '--build-property', 'upload.maximum_size=1966080',
+  '--build-property', 'compiler.c.elf.extra_flags=-Wl,--wrap=mbedtls_x509_crt_parse_der',
   '--output-dir', $buildDir
 )
 if ($ConfigFile) { $arguments += @('--config-file', $ConfigFile) }

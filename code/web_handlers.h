@@ -21,12 +21,16 @@ void sendJsonResponse(int status, const String &json);
 void handleRoot();
 void handleQuery();
 bool wifiConnectAll();
+void wifiBeginDiagnostics();
 void wifiStartAp();
 void wifiMaintenanceLoop();
 bool wifiProvisioningMode();
 bool wifiStartScan(String &message);
 String wifiScanStatusJson();
-bool wifiStartConnectionTest(const String &ssid, const String &pass, String &message);
+bool wifiStartConnectionTest(const String &ssid, const String &pass, String &message,
+                             bool saveOnSuccess = false);
+bool wifiStartUsbWifiTrace(const String &ssid, const String &pass, bool legacy, String &message);
+bool wifiRetrySavedNetwork(const String &ssid, String &message);
 String wifiConnectionTestJson();
 void handleATCommand();
 void handlePing();

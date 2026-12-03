@@ -8,6 +8,7 @@
 #include "auth.h"
 #include "api_handlers.h"
 #include "sms_store.h"
+#include "esim_download.h"
 #include "esim_manager.h"
 #include "operator_manager.h"
 #include "sim_manager.h"
@@ -24,8 +25,8 @@ void setup() {
   Serial1.setRxBufferSize(MODEM_RX_BUFFER_SIZE);
   Serial1.begin(115200, SERIAL_8N1, RXD, TXD);
   while (Serial1.available()) Serial1.read();
-  modemPowerCycle();
-  while (Serial1.available()) Serial1.read();
+  // Match the board's working startup sequence and let modemInit probe the
+  // powered modem. A C3 restart does not require a modem power cycle.
   initConcatBuffer();
   loadConfig();
   configValid = isConfigValid();
@@ -38,6 +39,7 @@ void setup() {
   // WebServer 依赖 WiFi 协议栈的事件队列,必须先初始化 WiFi 再起服务
   // persistent(false): 凭据只由本固件 NVS 管理,防止 esp 自动重连旧网络干扰热点
   WiFi.persistent(false);
+  wifiBeginDiagnostics();
   WiFi.mode(WIFI_STA);
   authBegin();
   server.on("/", HTTP_GET, handleRoot);
@@ -137,10 +139,11 @@ void loop() {
   smsStoredMessageLoop();
   if (!operatorManagerIsBusy() && !simManagerIsBusy() && !smsStoredMessageIsBusy()) {
     esimManagerLoop();
+    esimDownloadLoop();
   }
+  factorySerialLoop();
   if (!esimIsBusy() && !operatorManagerIsBusy() && !simManagerIsBusy() &&
       !smsStoredMessageIsBusy()) {
-    factorySerialLoop();
     checkSerial1URC();
   }
   // Web requests only enqueue outbound SMS so the browser gets an immediate

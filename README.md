@@ -1,6 +1,6 @@
 # eSIM SMS Forwarder Board
 
-面向 **ESP32-C3** 与 **ML307 系列 4G 模组** 的短信转发网关固件、Web 管理台与 USB 工具链，在原有短信转发与 eSIM 切卡能力基础上，完整实现了**设备端独立向小白卡（可写 eUICC）下载并写入 eSIM Profile（SGP.22）**的功能。
+面向 **ESP32-C3** 与 **ML307 系列 4G 模组** 的短信转发网关固件、Web 管理台与 USB 工具链，在原有短信转发与 eSIM 切卡能力基础上，完整实现了**设备端独立向可写 eUICC 卡下载并写入 eSIM Profile（SGP.22）**的功能。
 
 仓库地址：[https://github.com/ihxw/esim-sms-forwarder-board](https://github.com/ihxw/esim-sms-forwarder-board)
 
@@ -10,8 +10,8 @@
 
 ## 核心特性
 
-### 1. 设备端 eSIM / 小白卡 Profile 写入与管理（SGP.22）
-- **无需手机或专用读卡器**：ESP32-C3 通过 Wi-Fi 直连运营商 SM-DP+ 服务器，经板载 ML307 模组将 Profile 直接写入插入卡槽的可写 eUICC（小白卡），并在安装完成后自动向运营商回传安装回执（Notification）。
+### 1. 设备端 eSIM / eUICC 卡 Profile 写入与管理（SGP.22）
+- **无需手机或专用读卡器**：ESP32-C3 通过 Wi-Fi 直连运营商 SM-DP+ 服务器，经板载 ML307 模组将 Profile 直接写入插入卡槽的可写 eUICC 卡，并在安装完成后自动向运营商回传安装回执（Notification）。
 - **双格式激活码支持**：
   - 原生 `LPA:1$<SM-DP+ 域名>$<MatchingID>` 字符串；
   - Apple eSIM 通用链接（`https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA:1$...`），自动提取并 URL 解码 `carddata`。
@@ -84,9 +84,9 @@ python3 tools/wifi_usb.py connect
 
 ---
 
-### 2. 写入与管理 eSIM Profile（小白卡）
+### 2. 写入与管理 eSIM Profile（eUICC 卡）
 
-前置条件：设备已连上可访问公网的 Wi-Fi、已完成 NTP 时间同步，且卡槽已插入支持 SGP.22 的可写 eUICC（小白卡）。
+前置条件：设备已连上可访问公网的 Wi-Fi、已完成 NTP 时间同步，且卡槽已插入支持 SGP.22 的可写 eUICC 卡。
 
 #### 方式 A：Web 管理台写入
 1. 打开设备管理地址（如 `http://192.168.1.105`），进入 **SIM 管理 → 安装 eSIM Profile**。
@@ -97,10 +97,10 @@ python3 tools/wifi_usb.py connect
 #### 方式 B：USB 串口命令行工具（`tools/esim_usb.py`）
 
 ```bash
-# 1. 探测模组状态、Wi-Fi、时钟与小白卡 EID
+# 1. 探测模组状态、Wi-Fi、时钟与 eUICC 卡 EID
 python3 tools/esim_usb.py probe
 
-# 2. 读取小白卡中已安装的 Profile 列表
+# 2. 读取 eUICC 卡中已安装的 Profile 列表
 python3 tools/esim_usb.py profiles
 
 # 3. 写入单个 eSIM（支持 Apple 链接或 LPA:1$ 字符串，-v 显示设备实时阶段日志）

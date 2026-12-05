@@ -601,45 +601,46 @@ bool esimDeleteProfile(const String &profileId, String &message) {
     message = "实体 SIM 没有可删除的 eSIM Profile";
     return false;
   }
-  if (!simManagerIsReady()) {
-    message = "SIM 尚未就绪";
-    return false;
-  }
   if (esimIsBusy()) {
-    message = "eSIM 切换任务正在执行";
+    message = "eSIM 任务正在执行，请稍后重试";
     return false;
   }
   String normalized = profileId;
+  normalized.trim();
   normalized.toUpperCase();
-  bool found = false;
-  bool enabled = false;
-  for (uint8_t i = 0; i < profileCount; ++i) {
-    if (profiles[i].id.equalsIgnoreCase(normalized)) {
-      found = true;
-      enabled = profiles[i].enabled;
-    }
+  if (!normalized.length()) {
+    message = "缺少要删除的 Profile ID 或 ICCID";
+    return false;
   }
+
+  auto findProfile = [&](String &targetAid, bool &wasEnabled) -> bool {
+    for (uint8_t i = 0; i < profileCount; ++i) {
+      if (profiles[i].id.equalsIgnoreCase(normalized) ||
+          (profiles[i].iccid.length() && profiles[i].iccid.equalsIgnoreCase(normalized))) {
+        targetAid = profiles[i].id;
+        wasEnabled = profiles[i].enabled;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  String targetAid;
+  bool wasEnabled = false;
+  bool found = profileListLoaded && findProfile(targetAid, wasEnabled);
   if (!found) {
     String error;
     if (!readProfiles(error)) {
       message = error;
       return false;
     }
-    for (uint8_t i = 0; i < profileCount; ++i) {
-      if (profiles[i].id == normalized) {
-        found = true;
-        enabled = profiles[i].enabled;
-      }
-    }
+    found = findProfile(targetAid, wasEnabled);
   }
-  if (!found) {
+  if (!found || targetAid.length() != 32) {
     message = "目标 Profile 不在当前 eUICC 列表中";
     return false;
   }
-  if (enabled) {
-    message = "不能删除正在使用的 Profile，请先切换到其他卡功能";
-    return false;
-  }
+
   profileIoBusy = true;
   int channel = -1;
   String error;
@@ -648,28 +649,112 @@ bool esimDeleteProfile(const String &profileId, String &message) {
     message = error;
     return false;
   }
-  String request = "BF33124F10" + normalized;
-  String apdu = hexByte(channelCla(channel)) + "E2910015" + request + "00";
+
   String data;
   uint16_t status = 0;
-  bool transmitted = transmitApdu(channel, apdu, data, status, error);
+  bool transmitted = false;
+
+  if (wasEnabled) {
+    // SGP.22 ES10c.DisableProfile (BF32) with refreshFlag=FALSE (0x00) so the
+    // logical channel stays usable for the immediate DeleteProfile APDU.
+    String disableReq = "BF3217A0124F10" + targetAid + "810100";
+    String disableApdu = hexByte(channelCla(channel)) + "E291001A" + disableReq + "00";
+    transmitted = transmitApdu(channel, disableApdu, data, status, error);
+    if (!transmitted) {
+      closeChannel(channel);
+      profileIoBusy = false;
+      message = error.length() ? error : "停用当前 Profile 失败";
+      return false;
+    }
+    if (status == 0x9000 && data.length()) {
+      int disableRes = profileOpResult(data, 0xBF32);
+      if (disableRes != 0 && disableRes != 2) {
+        closeChannel(channel);
+        profileIoBusy = false;
+        if (disableRes == 1) message = "目标 Profile 不存在";
+        else if (disableRes == 3) message = "运营商策略禁止停用该 Profile";
+        else if (disableRes == 5) message = "SIM Toolkit 忙，请稍后重试";
+        else message = disableRes > 0 ? "停用当前 Profile 失败，eUICC 返回码 " + String(disableRes)
+                                      : "停用当前 Profile 响应无法解析";
+        return false;
+      }
+    } else if (status != 0x9000 && (status >> 8) != 0x91) {
+      closeChannel(channel);
+      profileIoBusy = false;
+      message = "eUICC 拒绝停用请求 (SW=" + hexByte(status >> 8) + hexByte(status & 0xff) + ")";
+      return false;
+    }
+  }
+
+  auto sendDeleteOnChannel = [&](int ch) -> bool {
+    String request = "BF33124F10" + targetAid;
+    String apdu = hexByte(channelCla(ch)) + "E2910015" + request + "00";
+    return transmitApdu(ch, apdu, data, status, error);
+  };
+
+  transmitted = sendDeleteOnChannel(channel);
+  int result = (transmitted && status == 0x9000 && data.length()) ? profileOpResult(data, 0xBF33) : -1;
+
+  // Some eUICCs require reopening the ISD-R channel after DisableProfile before accepting DeleteProfile.
+  if (wasEnabled && (!transmitted || status != 0x9000 || result == 2)) {
+    closeChannel(channel);
+    channel = -1;
+    delay(300);
+    String reopenError;
+    if (openIsdr(channel, reopenError)) {
+      error = "";
+      transmitted = sendDeleteOnChannel(channel);
+      result = (transmitted && status == 0x9000 && data.length()) ? profileOpResult(data, 0xBF33) : -1;
+    }
+  }
+
+  // Fallback for strict eUICCs that require a SIM refresh before transitioning out of enabled state.
+  if (wasEnabled && transmitted && status == 0x9000 && result == 2 && channel >= 0) {
+    String refreshDisableReq = "BF3217A0124F10" + targetAid + "8101FF";
+    String refreshDisableApdu = hexByte(channelCla(channel)) + "E291001A" + refreshDisableReq + "00";
+    String dummyData;
+    uint16_t dummyStatus = 0;
+    String dummyError;
+    transmitApdu(channel, refreshDisableApdu, dummyData, dummyStatus, dummyError);
+    closeChannel(channel);
+    profileIoBusy = false;
+    modemReady = false;
+    simManagerInvalidate();
+    operatorManagerInvalidate();
+    esimManagerInvalidateProfiles();
+    message = "当前 Profile 已提交停用，请等待几秒后刷新列表并再次删除";
+    return false;
+  }
+
   closeChannel(channel);
   profileIoBusy = false;
+
   if (!transmitted) {
-    message = error;
+    message = error.length() ? error : "删除请求发送失败";
     return false;
   }
   if (status != 0x9000) {
     message = "eUICC 拒绝删除请求 (SW=" + hexByte(status >> 8) + hexByte(status & 0xff) + ")";
     return false;
   }
-  int result = data.length() ? profileOpResult(data, 0xBF33) : -1;
   if (result != 0) {
-    message = result > 0 ? "删除失败，eUICC 返回码 " + String(result)
-                         : "删除响应无法解析";
+    if (result == 1) message = "目标 Profile 不存在";
+    else if (result == 2) message = "Profile 尚未停用，无法删除";
+    else if (result == 3) message = "运营商策略禁止删除该 Profile";
+    else message = result > 0 ? "删除失败，eUICC 返回码 " + String(result)
+                              : "删除响应无法解析";
     return false;
   }
+
   esimManagerInvalidateProfiles();
+  if (wasEnabled) {
+    modemReady = false;
+    simManagerInvalidate();
+    operatorManagerInvalidate();
+  }
+  String refreshError;
+  readProfiles(refreshError);
+  message = wasEnabled ? "已停用并删除当前 Profile" : "Profile 已删除";
   return true;
 }
 

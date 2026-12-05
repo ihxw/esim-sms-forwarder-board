@@ -140,6 +140,26 @@ void handleFactoryEsim(String command) {
     Serial.println(esimProfilesJson());
     return;
   }
+  if (command.substring(0, 7).equalsIgnoreCase("DELETE ")) {
+    String target = command.substring(7);
+    target.trim();
+    if (!target.length()) {
+      Serial.println("@@ESIM_DELETE:{\"ok\":false,\"message\":\"请提供要删除的 Profile ID 或 ICCID\"}");
+      return;
+    }
+    if (esimIsBusy() || operatorManagerIsBusy() || simManagerIsBusy() ||
+        smsStoredMessageIsBusy() || modemIsBusy()) {
+      Serial.println("@@ESIM_DELETE:{\"ok\":false,\"message\":\"模组忙，请稍后重试\"}");
+      return;
+    }
+    String message;
+    const bool ok = esimDeleteProfile(target, message);
+    Serial.print("@@ESIM_DELETE:");
+    Serial.println(String("{\"ok\":") + (ok ? "true" : "false") +
+                   ",\"id\":\"" + jsonEscapeFactory(target) +
+                   "\",\"message\":\"" + jsonEscapeFactory(message) + "\"}");
+    return;
+  }
   if (command.substring(0, 9).equalsIgnoreCase("DOWNLOAD ")) {
     String rest = command.substring(9);
     rest.trim();

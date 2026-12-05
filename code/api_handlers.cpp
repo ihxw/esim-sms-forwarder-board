@@ -350,8 +350,12 @@ void handleApiEsimEid() {
 
 void handleApiEsimDelete() {
   if (!authRequireCsrf()) return;
-  if (!simManagerIsReady()) {
+  if (!simManagerIsReady() && !esimIsSupported() && esimCapabilityKnown()) {
     sendJsonResponse(409, "{\"ok\":false,\"error\":\"sim_not_ready\",\"message\":\"SIM 尚未就绪\"}");
+    return;
+  }
+  if (esimIsBusy()) {
+    sendJsonResponse(409, "{\"ok\":false,\"error\":\"esim_busy\",\"message\":\"正在执行其他 eSIM 任务，请稍后重试\"}");
     return;
   }
   if (modemIsBusy()) {
@@ -359,8 +363,9 @@ void handleApiEsimDelete() {
     return;
   }
   String id = server.arg("id");
-  if (id.length() != 32) {
-    sendJsonResponse(400, "{\"ok\":false,\"error\":\"invalid_profile\"}");
+  id.trim();
+  if (id.length() < 18 || id.length() > 32) {
+    sendJsonResponse(400, "{\"ok\":false,\"error\":\"invalid_profile\",\"message\":\"Profile ID 或 ICCID 格式无效\"}");
     return;
   }
   String message;
@@ -368,7 +373,8 @@ void handleApiEsimDelete() {
     sendJsonResponse(400, "{\"ok\":false,\"message\":\"" + jsonEscape(message) + "\"}");
     return;
   }
-  sendJsonResponse(200, "{\"ok\":true,\"message\":\"Profile 已删除\"}");
+  sendJsonResponse(200, "{\"ok\":true,\"message\":\"" +
+                            jsonEscape(message.length() ? message : String("Profile 已删除")) + "\"}");
 }
 
 void handleApiEsimDownloadStatus() {

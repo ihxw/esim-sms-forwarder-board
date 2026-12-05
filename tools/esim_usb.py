@@ -71,6 +71,21 @@ def do_profiles(fd, verbose=False):
     return 0 if data.get("ok") else 1
 
 
+def do_delete(fd, target, verbose=False):
+    res = None
+    for _ in range(15):
+        res = send_command(fd, f"FACTORY ESIM DELETE {target.strip()}", "@@ESIM_DELETE:", timeout=30, verbose=verbose)
+        if res.get("ok"):
+            break
+        msg = res.get("message", "")
+        if "其他任务" in msg or "模组忙" in msg:
+            time.sleep(1.0)
+            continue
+        break
+    print(json.dumps(res or {"ok": False, "message": "无响应"}, ensure_ascii=False, indent=2))
+    return 0 if res and res.get("ok") else 1
+
+
 def do_download(fd, activation, confirmation="", timeout=180, verbose=False):
     cmd = f"FACTORY ESIM DOWNLOAD {activation.strip()}"
     if confirmation:
@@ -115,6 +130,9 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("probe", help="检测模组与 eUICC 状态")
     sub.add_parser("profiles", help="读取 eUICC 中已安装的 Profile 列表")
+    rm = sub.add_parser("delete", help="删除指定的 eSIM Profile（支持 AID 或 ICCID；当前启用中的 Profile 会先停用再删除）")
+    rm.add_argument("target", help="Profile ID（32 位 AID）或 ICCID")
+    rm.add_argument("-y", "--yes", action="store_true", help="跳过交互确认直接删除")
     sub.add_parser("modem-reset", help="硬重启蜂窝模组")
     sub.add_parser("data-check", help="执行安全模式蜂窝数据联网检测（不操作 CGACT）")
     dl = sub.add_parser("download", help="写入单个 eSIM 激活码或 Apple eSIM 链接")
@@ -133,6 +151,16 @@ def main():
                 return do_probe(fd, args.verbose)
             if args.action == "profiles":
                 return do_profiles(fd, args.verbose)
+            if args.action == "delete":
+                if not args.yes:
+                    if not sys.stdin.isatty():
+                        print("错误: 非交互模式下删除 eSIM Profile 请传入 --yes 确认", file=sys.stderr)
+                        return 1
+                    answer = input(f"确认永久删除 eSIM Profile ({args.target})？此操作不可恢复，输入 yes 继续: ").strip()
+                    if answer.lower() != "yes":
+                        print("已取消删除")
+                        return 1
+                return do_delete(fd, args.target, args.verbose)
             if args.action == "modem-reset":
                 res = send_command(fd, "FACTORY MODEM RESET", "@@MODEM_RESET:", timeout=35, verbose=args.verbose)
                 print(json.dumps(res, ensure_ascii=False, indent=2))

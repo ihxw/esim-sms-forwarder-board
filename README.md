@@ -23,7 +23,7 @@
   - 安装阶段按 ASN.1 DER TLV 顺序流式分块发送 APDU 至 eUICC，解决 ESP32-C3 堆内存受限导致的大 Profile OOM 问题。
 - **eUICC 通道三级兼容与多 Profile 管理**：
   - 自动在 `AT+CCHO`/`AT+CGLA`、逻辑通道 `AT+CSIM`、基础通道 `AT+CSIM` 之间降级适配，支持最多 32 轮 `0x61` 分段响应读取；
-  - 支持读取 EID、列出最多 24 个已安装 Profile、一键切换启用（`ML307Y` 走 `AT+CFUN=1,1` 软重启，其余型号走 EN 硬复位）以及删除未启用的 Profile。
+  - 支持读取 EID、列出最多 24 个已安装 Profile、一键切换启用（`ML307Y` 走 `AT+CFUN=1,1` 软重启，其余型号走 EN 硬复位）以及删除已安装的 Profile（含自动先停用再删除当前使用中的 Profile）。
 - **Web + USB 双入口**：既可在网页管理台操作，也可通过 `tools/esim_usb.py` 在 USB 串口直接探测 EID、查看 Profile、单条或批量写入。
 
 ### 2. 蜂窝模组与短信网关
@@ -112,10 +112,13 @@ python3 tools/esim_usb.py -v download "LPA:1$smdp.example.com$MATCHING-ID" --con
 # 4. 批量写入（支持传入多个链接或 @links.txt；--stop-on-success 表示成功写入一条后停止）
 python3 tools/esim_usb.py -v batch --stop-on-success @links.txt
 
-# 5. 执行安全模式蜂窝数据联网检测（CGATT / APN / 蜂窝 IP / DNS / Ping，不操作 CGACT）
+# 5. 删除指定 eSIM Profile（支持 32 位 AID 或 ICCID；当前启用中的 Profile 会自动先停用再删除）
+python3 tools/esim_usb.py delete <AID_OR_ICCID> --yes
+
+# 6. 执行安全模式蜂窝数据联网检测（CGATT / APN / 蜂窝 IP / DNS / Ping，不操作 CGACT）
 python3 tools/esim_usb.py data-check
 
-# 6. 如需手动硬重启蜂窝模组
+# 7. 如需手动硬重启蜂窝模组
 python3 tools/esim_usb.py modem-reset
 ```
 
@@ -132,6 +135,7 @@ python3 tools/esim_usb.py modem-reset
 | `FACTORY ESIM PROFILES` | `@@ESIM_PROFILES:` | 刷新并返回 eUICC 内全部 Profile JSON |
 | `FACTORY ESIM DOWNLOAD <lpa_or_url> [confirm]` | `@@ESIM_DL:` | 启动异步 eSIM 下载与写入任务 |
 | `FACTORY ESIM STATUS` | `@@ESIM_DL:` | 查询当前写入阶段、已下载字节数与结果 |
+| `FACTORY ESIM DELETE <aid_or_iccid>` | `@@ESIM_DELETE:` | 删除指定 eSIM Profile（当前启用中的 Profile 自动先停用再删除） |
 | `FACTORY MODEM RESET` | `@@MODEM_RESET:` | 通过 `MODEM_EN_PIN` 硬重启蜂窝模组 |
 | `FACTORY DATA CHECK` | `@@DATA_CHECK:` | 安全模式蜂窝数据联网检测（不操作 CGACT，返回 CGATT/APN/IP/DNS/Ping JSON） |
 
